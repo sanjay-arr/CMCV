@@ -104,6 +104,13 @@ class EvidenceAggregator:
         tm = float(self.theta_minus.get(key, 0.65))
         if self.calibrator and claim_type in self.calibrator.fitted_theta_minus:
             tm = self.calibrator.fitted_theta_minus[claim_type]
+        # Prefer empirical per-scope threshold fitted on calibration data with matching |J_i|
+        if (
+            self.use_scope_dependent_theta
+            and self.calibrator
+            and (claim_type, scope_size) in self.calibrator.fitted_theta_plus_by_scope
+        ):
+            return self.calibrator.fitted_theta_plus_by_scope[(claim_type, scope_size)], tm
         alpha = float(self.alpha_base.get(key, 0.06))
         tp = scope_adjusted_theta_plus(
             base_tp,

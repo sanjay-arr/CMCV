@@ -244,3 +244,4 @@ class TurnResult(BaseModel):
     ledger: list[LedgerEntry] = Field(default_factory=list)
     stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
     unaligned_claims: list[str] = Field(default_factory=list)
+    reverification_summary: dict[str, Any] = Field(default_factory=dict)

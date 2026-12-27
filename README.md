@@ -4,196 +4,155 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-green)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Official reference implementation of:
+Reference implementation of:
 
 > **Cross-Modal Consistency Verification for Fine-Grained Hallucination Detection and Mitigation in Vision Retrieval-Augmented Generation**  
-> **Authors:** Keerthan D, Akash M, Sanjay G — *Saveetha Engineering College (Autonomous), Chennai, India*
+> **Authors:** Dr. Resmi R Nair, Dr. K. Michael Mahesh, Dr. Aswini J, Akash M, Sanjay G, Keerthan D — *Saveetha Engineering College (Autonomous), Chennai, India*
 
 ---
 
 ## Overview
 
-Vision Retrieval-Augmented Generation (Vision RAG) systems retrieve visual pages (documents, charts, diagrams, scenes) and condition a Vision-Language Model (VLM) on multi-page evidence plus dialogue history. Standard VLMs remain prone to fine-grained **object**, **attribute**, **count**, **spatial**, and **OCR/numeric** hallucinations—and unmitigated errors persist into future dialogue turns (**History-Induced Drift**).
-
-**CMCV** introduces a decoupled, 4-stage post-hoc verification and deterministic span-mitigation pipeline (**Algorithm 1**) that returns calibrated dual evidence $(\sigma_{ij}^+, \sigma_{ij}^-) \in [0, 1]^2$, enforces strict `(0.0, 0.0)` abstention whenever a verifier cannot judge, adjusts acceptance thresholds for multi-page scope size $|J_i|$, applies right-to-left template span edits without free-form LLM rewriting, and maintains verified-only dialogue history $H_t$.
-
-```mermaid
-flowchart LR
-    Q["Query q_t + Verified History H_{t-1}"] --> R["Retriever (ColPali / VisRAG / LocalPatch)"]
-    R --> G["Generator G -> Draft y_t"]
-    G --> S1["Stage 1: Decoupled Decomposer D + Span Aligner (Eq. 1)"]
-    S1 --> S2["Stage 2: Typed Verifiers (obj, cnt, spa, attr, ocr) -> (σ+, σ-)"]
-    S2 --> S3["Stage 3: Calibrator + Scope-Aware Aggregator (Eqs. 6–8)"]
-    S3 --> S4["Stage 4: Right-to-Left Template Editor + Re-Verify (Eq. 9)"]
-    S4 --> OUT["Mitigated y^_t + Provenance Ledger + Updated H_t"]
-```
-
----
-
-## Core Mathematical Formulation
+Vision Retrieval-Augmented Generation (Vision RAG) retrieves visual page images (documents, charts, diagrams, scenes) and conditions a black-box LVLM generator on multi-page evidence plus dialogue history. CMCV implements the decoupled 4-stage post-generation verification and span-mitigation pipeline (**Algorithm 1**):
 
 1. **Stage 1 — Typed Atomic Claim Decomposition (Eq. 1):**  
-   Extracts $a_i = (c_i, \tau_i, s_i)$ with $\tau_i \in \{\text{obj}, \text{attr}, \text{cnt}, \text{spa}, \text{ocr}\}$ and exact/fuzzy aligned character spans $s_i = [l_i, r_i) \subseteq [0, |y_t|)$, resolving explicit page/figure scope $P_i \subseteq \{1..k\}$ (or $J_i = \{1..k\}$ when unscoped) and excluding non-visual connectives.
-2. **Stage 2 — Typed Evidence-Routed Verifiers:**
-   - **Global Invariant:** Whenever a verifier cannot judge (missing anchor, non-exclusive attribute, low grounding $g < \gamma_g$, near-tie spatial dead zone $|m_r| < \mu$, crowding/range overflow, quality degradation, or unscoped absence), it returns $(0.0, 0.0)$ with a structured `CauseTag`.
-   - **Count (`cnt`, Eq. 2):** Exact $O(|B|^2)$ Poisson-binomial dynamic programming after NMS:
-     $$P(N_{ij}=n) = \sum_{S \subseteq B_{ij},\, |S|=n} \prod_{b \in S}\tilde{p}(b) \prod_{b \notin S}(1-\tilde{p}(b))$$
-     Multi-page totals deduplicate near-duplicate pages via perceptual dHash / cosine similarity and convolve per-page PMFs (`np.convolve`).
-   - **Spatial (`spa`, Eq. 3):** Evaluated only when both entities are grounded on the same page with $g_1, g_2 \ge \gamma_g$. Computes directional margin $m_r(b_1, b_2) = \delta_r \frac{c(b_2) - c(b_1)}{D}$ or containment $m_{\text{inside}}(b_1, b_2) = 2\cdot\text{IoA}(b_1, b_2) - 1$, returning $\sigma^+ = g\mathbb{I}[m_r \ge \mu]$, $\sigma^- = g\mathbb{I}[m_r \le -\mu]$, and $(0, 0)$ inside dead zone $|m_r| < \mu$.
-   - **Attribute (`attr`, Eq. 4):** Crops only the grounded bounding box $x$ and computes mutually exclusive softmax over $\{a\} \cup \mathcal{A}^-$:
-     $$\hat{s}_a = \frac{\exp(\kappa \cos(f_{\text{img}}(x), f_{\text{txt}}(a)))}{\sum_{a' \in \{a\} \cup \mathcal{A}^-} \exp(\kappa \cos(f_{\text{img}}(x), f_{\text{txt}}(a')))}$$
-   - **OCR & Numeric (`ocr`, Eq. 5):** Unicode NFKC normalization, layout-anchor matching, unit/scale parsing, and tolerance check $|\hat{x} - x| \le \max(\epsilon_{\text{abs}}, \epsilon_{\text{rel}}|x|)$ (distinguishing exact rounding from explicit approximate qualifiers).
-3. **Stage 3 — Calibration & Scope-Dependent Aggregation (Eqs. 6–8):**
-   - Per-type Temperature Scaling / Isotonic Regression with Wilson LCB threshold fitting.
-   - Max-pool aggregation $S_i^+ = \max_{j \in J_i} \sigma_{ij}^+$, $S_i^- = \max_{j \in J_i} \sigma_{ij}^-$ (Eq. 6).
-   - Scope-dependent threshold $\theta_\tau^+(|J_i|)$ controlling the multi-page union false-positive rate $1 - (1-\alpha_\tau)^{|J_i|}$ via per-page budget $1 - (1-\epsilon)^{1/|J_i|}$ (Eq. 7).
-   - Three-way verdict (Eq. 8): `Supported`, `Contradicted`, or `Unverifiable`.
-4. **Stage 4 — Deterministic Span Mitigation & Verified-Only History (Eq. 9):**
-   - Right-to-left template span substitution/excision/hedging, single re-verification pass, non-factual hedge exclusion from retrieval queries, and verified-only history $H_t = H_{t-1} \cup \{(q_t, \hat{y}_t)\}$.
-5. **History-Induced Drift Rate (Eq. 10):**
-   $$DR = \frac{1}{N(T-1)} \sum_{n=1}^N \sum_{t=2}^T \mathbb{I}\!\left[\mathcal{E}(y_{n,t}^{\text{sys}}) > 0 \;\wedge\; \mathcal{E}(y_{n,t}^*) = 0\right]$$
+   Extracts `a_i = (c_i, tau_i, s_i)` with `tau_i ∈ {obj, attr, cnt, spa, ocr}`, exact/fuzzy verbatim quote alignment, explicit page-scope resolution (`P_i` or unscoped `J_i = {1..k}`), non-visual connective exclusion, and `cited_pages` propagation for page-attribution mismatch detection. Backends: `rule`, `openai`, and `huggingface` (`Qwen/Qwen2.5-1.5B-Instruct` or configurable).
+2. **Stage 2 — Evidence-Routed Typed Verifiers (Table 3, Eqs. 2–5):**  
+   Every verifier returns dual scores `(sigma+, sigma-) ∈ [0, 1]^2` and strictly returns `(0.0, 0.0)` with a structured `CauseTag` whenever it cannot judge (missing anchor, quality degradation, non-exclusive attribute, crowding/range overflow, near-tie spatial dead zone, object-centered frame, or unscoped absence).
+   - **`obj` (Grounding DINO):** Max box confidence; absence refutation `rho_ij * (1 - sigma+)` allowed **only** for page-scoped non-degraded claims.
+   - **`cnt` (Eq. 2):** Exact `O(|B|^2)` Poisson-binomial DP after NMS with page-quality guard, crowding guard, unscoped multi-page false-conflict suppression, and mean-centered perceptual deduplication + PMF convolution for cross-page totals.
+   - **`spa` (Eq. 3):** Same-page grounding guard (`g1, g2 >= gamma_g`), signed directional margin / IoA containment, spatial dead zone `|m_r| < mu`, object-centered frame abstention, and multi-instance sign-consensus guard.
+   - **`attr` (Eq. 4):** Region-cropped (bare-entity grounded, never leaking the claimed attribute into the detector) mutually exclusive softmax with **CLIP** or **SigLIP**, strictly honoring `sigma+ = g * s_hat_a` and `sigma- = g * max_{a' in A^-} s_hat_{a'}` with calibration-fitted `kappa`.
+   - **`ocr` (Eq. 5):** RapidOCR / PaddleOCR / CPU fallback with NFKC normalization, phrase-level multi-word anchor matching, list-index prefix stripping, fused chart token support, typewriter `$` ↔ `S` normalization, prose-token rejection, and precision-aware rounding tolerance (wider tolerance only for explicit approximation qualifiers).
+3. **Stage 3 — Calibration, Scope-Dependent Aggregation & 3-Way Verdict (Eqs. 6–8):**  
+   Per-type Temperature Scaling or Isotonic Regression (excluding `(0, 0)` unjudgeable samples from logit fitting), empirical `kappa` fitting, empirical per-`k` threshold support with Eq. 7 analytical fallback, and mutually exclusive 3-way verdicts (`Supported`, `Contradicted`, `Unverifiable`).
+4. **Stage 4 — Right-to-Left Span Mitigation & Verified-Only History (Eq. 9):**  
+   Deterministic right-to-left template replacements / excision / hedging, single re-verification pass with `reverification_summary`, non-factual hedge exclusion from next-turn retrieval queries, and verified-only dialogue history `H_t`.
 
 ---
 
-## Installation
+## Installation (Windows PowerShell)
 
-```bash
+```powershell
 python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+
+# For NVIDIA RTX 50-series (sm_120) install CUDA 12.8 PyTorch first:
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+
+# Install CMCV with GPU vision verifiers, RapidOCR, Streamlit UI, and dev tools:
+.\.venv\Scripts\python.exe -m pip install -e ".[gpu,ocr,ui,dev]"
 ```
 
-Optional extras for GPU vision/VLM models and PaddleOCR:
-```bash
-pip install -e ".[gpu,ocr,dev]"
-```
-
----
-
-## Quickstart & Table 4 Worked Example
-
-Reproduce the **Table 4 worked example** end-to-end on rendered PNG pages using the CPU reference backends:
-
-```bash
-python scripts/demo_worked_example.py
-```
-
-Observed execution output:
-```text
-Draft y_t:     There are three blue bars on page 2, the legend is at the left of the plot on page 2, and the 2023 value is 4.5 on page 2. A dashed trend line is shown.
-Mitigated y^t: There are four blue bars on page 2, the legend is at the right of the plot on page 2, and the 2023 value is 4.5 on page 2. [unverified: A dashed trend line is shown].
-```
-
-### CLI Commands
-
-```bash
-# Verify a draft response against one or more page images
-cmcv verify -i page1.png -i page2.png -d "There are three blue bars on page 2."
-
-# Fit per-type calibrators + Wilson LCB thresholds
-cmcv calibrate --input calibration_samples.json --method temperature --epsilon 0.05
-
-# Run the self-contained local CPU benchmark
-cmcv bench --mode local --out-dir results
-
-# Generate analytical Fig. 2 and benchmark PNG charts
-cmcv plot --results-dir results --assets-dir assets
+For CPU-only usage:
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
 ---
 
-## Local Controlled Benchmark (CPU Reference Backend)
+## Quickstart & CLI Usage
 
-> **Scope Notice:** The metrics below are measured directly in this workspace using `python benchmarks/run_local_benchmark.py` on **self-contained rendered PNG visual scenes, bar charts, and KPI document tables** with the CPU pixel/OCR reference backends (`src/cmcv/verifiers/cpu_backends.py`). They verify end-to-end algorithmic correctness and ablation behavior, and are **not** public POPE/DocVQA/HallusionBench GPU numbers.
+```powershell
+# 1. Verify claims across one or more real images (with fitted calibrator)
+.\.venv\Scripts\cmcv.exe verify `
+  -i page1.jpg `
+  -i page2.png `
+  -d "There is a red fire hydrant on page 1. On page 2, Personnel is `$11,228.00 and Travel Budget is `$500.00." `
+  --backend vision `
+  --calibration results\real_complex_calibrator.json
 
-### Summary Metrics (`results/local_benchmark_results.json`)
+# 2. Full image analyzer (scene classification, detections + colors, OCR, Q&A)
+.\.venv\Scripts\cmcv.exe analyze -i photo.jpg -q "What color is the fire hydrant?" --save-annotated annotated.png
 
-| Metric | Measured Value |
-| --- | ---: |
-| Clean Split Exact Accuracy | **0.9524** |
-| Clean Split Contradicted F1 | **1.0000** |
-| Clean Split Supported F1 | **0.9565** |
-| Clean Split False-Correction Rate (FCR) | **0.0000** |
-| Degraded Split Abstention Accuracy (Blur / Low-Res / Gold-Removed) | **1.0000** |
-| Combined Score ECE | **0.1135** |
-| R4 History-Induced Drift `DR` (Full CMCV, Verified-Only History Eq. 9) | **0.0000** |
-| R4 History-Induced Drift `DR` (Full History Ablation) | **1.0000** |
-| Mean Verification Latency per Turn (Uncached -> Index-Time Cached) | **398.76 ms -> 82.15 ms** |
+# 3. Interactive Streamlit Web UI
+.\.venv\Scripts\cmcv.exe ui
 
-### Table 6 Ablation Study (`results/ablation_summary.csv`)
+# 4. Fit per-type calibrators and Wilson LCB thresholds from labeled samples
+.\.venv\Scripts\cmcv.exe calibrate --input calibration_samples.json --method temperature --epsilon 0.05
 
-| Variant | Exact Acc. | Contradicted F1 | Supported F1 | Abstention Acc. | FCR | Span IoU | ECE | McNemar $p$ vs. Full |
+# 5. Reproduce the Table 4 worked example (synthetic CPU smoke test)
+.\.venv\Scripts\python.exe scripts\demo_worked_example.py
+```
+
+---
+
+## Real Complex-Image Evaluation (Non-Circular, Held-Out Test Split)
+
+> **Why the old "95.2% / 96%" number was misleading:** The earlier local benchmark evaluated only **25 synthetic flat white-background PIL-drawn claims** using pixel-threshold/glyph-template CPU heuristics matching the exact font used to draw them. It is kept only as a pipeline smoke test (`benchmarks/run_local_benchmark.py`).
+
+To evaluate honestly per **Section 5**, `scripts/eval_complex_real_benchmark.py` tests **real vision backbones** (`IDEA-Research/grounding-dino-base` on CUDA, `OpenCLIP ViT-B-32` / `SigLIP base-patch16-224` on CUDA, `RapidOCR` ONNX) on **601 claims across real complex images** with **zero oracle bounding boxes** and a **disjoint, source-stratified, image-grouped split** (`cal = 271`, `test = 330`):
+- **100 real cluttered COCO val2017 photos** (`obj` adversarial/popular + unscoped absence, `cnt` exact vs off-by-1, `spa` clear vs dead-zone near-ties + cross-page traps, degraded/blurred copies).
+- **58 visually verified `ocr` & `attr` claims** across scanned **DocVQA** financial tables/forms, **ChartQA** Pew Research line charts (including missing-anchor and graphical-only abstentions), and real **COCO** object crops (including non-exclusive subjective attributes).
+
+### Reproduce the Real Evaluation
+
+```powershell
+# 1. Fetch public COCO val2017 + ChartQA + DocVQA + HallusionBench samples into gitignored data/raw/complex_real/
+.\.venv\Scripts\python.exe scripts\extract_coco_parquet.py   # after downloading COCO val parquet
+.\.venv\Scripts\python.exe scripts\eval_complex_real_benchmark.py --max-coco 100 --attr-encoder clip --out-dir results --out-prefix real_complex
+.\.venv\Scripts\python.exe scripts\eval_complex_real_benchmark.py --max-coco 100 --attr-encoder siglip --out-dir results --out-prefix real_complex_siglip
+.\.venv\Scripts\python.exe scripts\plot_real_results.py
+```
+
+### Held-Out Test Summary (`n = 330` real claims, CLIP `ViT-B-32`, `kappa = 130.66`)
+
+| Operating Point / Ablation | Exact Acc. | Macro F1 | Supp. F1 | Contra. F1 | Unver. F1 | Abst. Acc. | FCR (C\|S) | FCR (any) | Coverage | Sel. Acc. | ECE | Brier | McNemar *p* |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Full CMCV (Cal. Balanced)** | **0.8394** | **0.8181** | **0.8421** | **0.8591** | **0.7532** | 0.9355 | 0.1457 | 0.2053 | 0.8606 | 0.8732 | 0.2084 | 0.1746 | 1.0000 |
+| Full CMCV (Uncalibrated) | 0.7485 | 0.7025 | 0.7970 | 0.7971 | 0.5133 | 0.9355 | 0.1192 | 0.2848 | 0.7515 | 0.8790 | 0.1875 | 0.1657 | 0.0000 |
+| Wilson Temp (`ε = 0.05`) | 0.2879 | 0.2783 | 0.0886 | 0.5302 | 0.2160 | **1.0000** | **0.0662** | 0.9536 | 0.2242 | 0.8649 | 0.1145 | 0.1292 | 0.0000 |
+| Wilson Iso (`ε = 0.05`) | 0.6455 | 0.6112 | 0.6862 | 0.7652 | 0.3822 | 0.9677 | 0.0993 | 0.4570 | 0.6182 | **0.8971** | **0.0947** | **0.0997** | 0.0000 |
+| `no_typed_routing` | 0.5515 | 0.5139 | 0.6442 | 0.4907 | 0.4068 | 0.7742 | 0.0927 | 0.3046 | 0.7364 | 0.6502 | 0.1154 | 0.2321 | 0.0000 |
+| `no_geometry_layer` | 0.7000 | 0.7158 | 0.7062 | 0.6765 | 0.7647 | 0.8387 | 0.2119 | 0.2517 | 0.8879 | 0.6997 | 0.1352 | 0.2176 | 0.0000 |
+| `binary_verdict` | 0.7727 | 0.5415 | 0.7692 | 0.8553 | 0.0000 | 0.0000 | 0.1722 | 0.1722 | 1.0000 | 0.7727 | 0.2012 | 0.1764 | 0.0013 |
+| `fixed_theta_plus` | 0.8364 | 0.8117 | 0.8392 | 0.8591 | 0.7368 | 0.9032 | 0.1457 | 0.2053 | 0.8636 | 0.8702 | 0.2062 | 0.1746 | 1.0000 |
+| `no_page_binding` | 0.8121 | 0.7614 | 0.8293 | 0.8439 | 0.6111 | 0.7097 | 0.1457 | 0.2119 | 0.8758 | 0.8512 | 0.1939 | 0.1778 | 0.0039 |
+
+*95% bootstrap CI on Full CMCV (Cal. Balanced) exact accuracy: **`[0.800, 0.879]`**.*
+
+### Per-Claim-Type Breakdown (`Full CMCV, Calibrated Balanced`, Held-Out Real Test)
+
+| Claim Type | *n* | Exact Acc. | Supp. F1 | Contra. F1 | Abst. Acc. | FCR (C\|S) | Sel. Acc. | ECE |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Full CMCV** | **0.9600** | **1.0000** | **0.9565** | **1.0000** | **0.0000** | 0.9613 | 0.1135 | 1.0000 |
-| `no_typed_routing` | 0.6000 | 0.3333 | 0.6429 | 0.6250 | 0.0000 | 0.9613 | 0.2884 | 0.0039 |
-| `no_geometry_layer` | 0.8800 | 0.7500 | 0.8800 | 1.0000 | 0.0000 | 0.9613 | 0.0934 | 0.5000 |
-| `binary_verdict` | 0.6800 | 1.0000 | 0.7500 | 0.0000 | 0.0000 | 0.9613 | 0.0832 | 0.0391 |
-| `fixed_theta_plus` | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.9613 | 0.1223 | 1.0000 |
-| `no_page_binding` | 0.9200 | 1.0000 | 0.9167 | 0.8750 | 0.0000 | 0.9613 | 0.0569 | 1.0000 |
-| `full_history` *(single-turn)* | 0.9600 | 1.0000 | 0.9565 | 1.0000 | 0.0000 | 0.9613 | 0.1135 | 1.0000 |
+| `obj` (COCO + POPE-adv) | 128 | 0.867 | 0.850 | 0.862 | 0.889 | 0.127 | 0.848 | 0.120 |
+| `cnt` (COCO Eq. 2 DP) | 108 | 0.824 | 0.816 | 0.845 | 0.981 | 0.241 | 0.840 | 0.233 |
+| `spa` (COCO Eq. 3 geom.) | 64 | 0.875 | 0.920 | 0.920 | 1.000 | **0.000** | **1.000** | 0.477 |
+| `ocr` (DocVQA + ChartQA) | 19 | 0.737 | 0.824 | 0.833 | 1.000 | **0.000** | **1.000** | **0.016** |
+| `attr` (CLIP `ViT-B-32`) | 11 | 0.636 | 0.571 | 0.727 | 1.000 | 0.400 | 0.750 | 0.279 |
+| `attr` (SigLIP `base-16`) | 11 | 0.273 | 0.000 | 0.571 | 1.000 | 0.000 | 1.000 | 0.558 |
 
-### R4 Multi-Turn Dialogue Drift (`results/r4_drift.csv`, 12 dialogues $\times$ 5 turns)
+### R3 Multi-Page Distractor Pool Sweep (`k ∈ {1, 3, 6, 10}`)
 
-| Turn | Full CMCV (Verified-Only History, Eq. 9) | Full History Ablation |
-| --- | ---: | ---: |
-| T1 | 0.0000 | 0.0000 |
-| T2 | 0.0000 | 1.0000 |
-| T3 | 0.0000 | 1.0000 |
-| T4 | 0.0000 | 1.0000 |
-| T5 | 0.0000 | 1.0000 |
+| Pool Size *k* | Gold-Present Acc. (`Full` / `Fixed θ+` / `Binary`) | Gold-Removed Abstention Acc. (`Full` / `Fixed θ+` / `Binary`) |
+| ---: | :---: | :---: |
+| 1 | `0.542` / `0.542` / `0.458` | **`0.708`** / `0.667` / `0.000` |
+| 3 | `0.292` / `0.500` / `0.458` | **`0.542`** / `0.375` / `0.000` |
+| 6 | `0.208` / `0.417` / `0.458` | **`0.542`** / `0.292` / `0.000` |
+| 10 | `0.167` / `0.458` / `0.458` | **`0.500`** / `0.333` / `0.000` |
 
-### Per-Stage Latency Breakdown (`results/latency_breakdown.csv`)
+> **Honest negative finding (per Section 5):** Raising `theta+(|J_i|)` analytically via Eq. 7 sharply protects abstention when the gold page is missing (`0.500` vs `0.333` at `k=10` and `0.000` for binary), while over-suppressing recall on gold-present unscoped queries (`0.167` vs `0.458` at `k=10`). Similarly, strict Wilson LCB at `ε = 0.05` on a modest calibration set drives `theta+` near `1.0` (cutting FCR to `0.066` and ECE to `0.116`, at the cost of `0.224` coverage). Larger domain calibration splits and empirical per-`k` threshold tuning are required to balance coverage and risk control.
 
-| Stage | Uncached (ms) | Index-Time Cached (ms) |
-| --- | ---: | ---: |
-| Stage 1: Decompose & Align | 0.994 | 0.842 |
-| Stage 2: Typed Verification | 251.361 | 57.953 |
-| Stage 3: Calibrate & Aggregate | 0.278 | 0.253 |
-| Stage 4: Mitigate Span Edits | 0.210 | 0.157 |
-| Stage 4: Single Re-Verification | 145.919 | 22.945 |
-| **Total CMCV Verification** | **398.762** | **82.151** |
+### Generated Real-Image Benchmark Figures (`assets/`)
 
-### Generated Figures (`assets/`)
-
-![Analytical Multi-Page Aggregation Curves (Fig. 2)](assets/fig2_analytical_aggregation.png)
-![Table 6 Ablation Comparison](assets/ablation_comparison.png)
-![R4 Multi-Turn Dialogue Drift](assets/multiturn_drift.png)
-![Per-Stage Latency Breakdown](assets/latency_breakdown.png)
+![Real Per-Type Performance and 3x3 Confusion Matrix](assets/real_per_type_confusion.png)
+![Real Table 6 Ablations & Calibration](assets/real_ablation_comparison.png)
+![Real R3 Multi-Page Distractor Sweep](assets/real_r3_multipage_sweep.png)
 
 ---
 
-## Full Public Benchmark Suite (R1–R4, GPU)
+## Synthetic CPU Smoke Benchmark (`benchmarks/run_local_benchmark.py`)
 
-Public Vision-RAG benchmarks (**R1: POPE / CHAIR**, **R2: HallusionBench**, **R3: DocVQA / InfographicVQA with distractors $k \in \{1,3,6,10\}$ & gold-removed split**, **R4: multi-turn dialogues**) are fully wired in [`benchmarks/regimes.py`](benchmarks/regimes.py) with GPU retrievers (`ColPaliRetriever`, `VisRAGRetriever`), `Qwen25VLGenerator`, `GroundingDINODetector`, `CLIPAttributeEncoder`, and `PaddleOCR`. They have not yet been executed on external GPU datasets in this repository.
-
-To run them once datasets and `cmcv[gpu,ocr]` are installed:
-
-```bash
-# R1: Object & Attribute Hallucination (POPE / CHAIR)
-cmcv bench --mode r1 --data-dir /path/to/pope_or_chair --out-dir results
-
-# R2: Spatial, Count & Subtle Visual Edits (HallusionBench)
-cmcv bench --mode r2 --data-dir /path/to/hallusion_bench --out-dir results
-
-# R3: Multi-Page DocVQA / InfographicVQA (distractors k in {1,3,6,10} & gold-removed)
-cmcv bench --mode r3 --data-dir /path/to/docvqa --out-dir results
-
-# R4: Multi-Turn Dialogue Drift
-cmcv bench --mode r4 --data-dir /path/to/dialogues_r4 --out-dir results
-```
+For zero-GPU CI verification of algorithmic invariants (Eqs. 1–10 and scripted `R4` drift plumbing), `benchmarks/run_local_benchmark.py` runs on **25 flat PIL-rendered scenes** (`results/local_benchmark_results.json`, `results/ablation_summary.csv`, `results/r4_drift.csv`, `results/latency_breakdown.csv`). **Do not cite these synthetic CPU smoke numbers as real-image accuracy.**
 
 ---
 
 ## Testing & Verification
 
-Run linting, unit/integration tests (`21` tests covering Eqs. 1–10 and all 6 Table 6 ablations), the worked example, benchmark suite, and figure generator:
-
-```bash
-ruff check src benchmarks scripts tests
-pytest -v
-python scripts/demo_worked_example.py
-python benchmarks/run_local_benchmark.py
-python scripts/generate_paper_figures.py
+```powershell
+.\.venv\Scripts\ruff.exe check src benchmarks scripts tests
+.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe scripts\demo_worked_example.py
 ```
 
 ---
@@ -201,11 +160,10 @@ python scripts/generate_paper_figures.py
 ## BibTeX Citation
 
 ```bibtex
-@inproceedings{keerthan2026cmcv,
-  title     = {Cross-Modal Consistency Verification for Fine-Grained Hallucination Detection and Mitigation in Vision Retrieval-Augmented Generation},
-  author    = {Keerthan, D. and Akash, M. and Sanjay, G.},
-  booktitle = {Proceedings of Vision RAG & Multimodal Verification},
-  year      = {2026},
-  institution = {Saveetha Engineering College (Autonomous), Chennai, India}
+@inproceedings{cmcv2026,
+  title       = {Cross-Modal Consistency Verification for Fine-Grained Hallucination Detection and Mitigation in Vision Retrieval-Augmented Generation},
+  author      = {Nair, Resmi R. and Mahesh, K. Michael and Aswini, J. and Akash, M. and Sanjay, G. and Keerthan, D.},
+  booktitle   = {Saveetha Engineering College (Autonomous), Chennai, India},
+  year        = {2026}
 }
 ```

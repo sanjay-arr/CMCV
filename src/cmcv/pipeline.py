@@ -10,7 +10,12 @@ from cmcv.aggregator import EvidenceAggregator
 from cmcv.cache import PageCache
 from cmcv.calibration import PerTypeCalibrator
 from cmcv.config import load_config
-from cmcv.decomposer import BaseDecomposer, RuleBasedDecomposer
+from cmcv.decomposer import (
+    BaseDecomposer,
+    HuggingFaceDecomposer,
+    OpenAICompatibleDecomposer,
+    RuleBasedDecomposer,
+)
 from cmcv.generator import BaseGenerator
 from cmcv.mitigator import SpanMitigator
 from cmcv.retriever import BaseRetriever, LocalPatchRetriever
@@ -24,7 +29,11 @@ from cmcv.schemas import (
     VerificationResult,
     VerifierEvidence,
 )
-from cmcv.verifiers.attribute_verifier import AttributeVerifier, CLIPAttributeEncoder
+from cmcv.verifiers.attribute_verifier import (
+    AttributeVerifier,
+    CLIPAttributeEncoder,
+    SigLIPAttributeEncoder,
+)
 from cmcv.verifiers.count_verifier import CountVerifier
 from cmcv.verifiers.cpu_backends import load_ocr_backend
 from cmcv.verifiers.object_verifier import HybridObjectDetector, ObjectVerifier
@@ -74,9 +83,23 @@ class CMCVPipeline:
         self.generator = generator
 
         dec_cfg = self.config.get("decomposer", {})
-        self.decomposer: BaseDecomposer = decomposer or RuleBasedDecomposer(
-            fuzzy_threshold=float(dec_cfg.get("fuzzy_align_threshold", 0.85))
-        )
+        if decomposer is not None:
+            self.decomposer: BaseDecomposer = decomposer
+        else:
+            dec_backend = str(dec_cfg.get("backend", "rule")).strip().lower()
+            fuzzy_th = float(dec_cfg.get("fuzzy_align_threshold", 0.85))
+            if dec_backend == "openai":
+                self.decomposer = OpenAICompatibleDecomposer(
+                    model=str(dec_cfg.get("model_name", "gpt-4o-mini")),
+                    fuzzy_threshold=fuzzy_th,
+                )
+            elif dec_backend == "huggingface":
+                self.decomposer = HuggingFaceDecomposer(
+                    model=str(dec_cfg.get("model_name", "Qwen/Qwen2.5-1.5B-Instruct")),
+                    fuzzy_threshold=fuzzy_th,
+                )
+            else:
+                self.decomposer = RuleBasedDecomposer(fuzzy_threshold=fuzzy_th)
 
         # Build Stage 2 typed verifiers
         ver_cfg = self.config.get("verifiers", {})
@@ -90,16 +113,30 @@ class CMCVPipeline:
         ret_cfg = self.config.get("retrieval", {})
 
         detector = HybridObjectDetector() if active_backend == "vision" else None
-        attr_encoder = CLIPAttributeEncoder() if active_backend == "vision" else None
+        attr_enc_name = str(attr_cfg.get("encoder", "clip")).strip().lower()
+        if active_backend == "vision":
+            attr_encoder: Any = (
+                SigLIPAttributeEncoder(model_name=str(attr_cfg.get("siglip_model", "google/siglip-base-patch16-224")))
+                if attr_enc_name == "siglip"
+                else CLIPAttributeEncoder(
+                    model_name=str(attr_cfg.get("clip_model", "ViT-B-32-quickgelu")),
+                    pretrained=str(attr_cfg.get("clip_pretrained", "openai")),
+                )
+            )
+        else:
+            attr_encoder = None
         ocr_backend = load_ocr_backend(prefer_rapid=(active_backend == "vision"))
 
+        min_res_px = int(obj_cfg.get("min_resolution_px", 128))
+        blur_th = float(obj_cfg.get("blur_laplacian_threshold", 25.0))
         self.object_verifier = ObjectVerifier(
             detector=detector,
             cache=self.cache,
             box_threshold=float(obj_cfg.get("box_threshold", 0.30)),
             default_neg_reliability=float(obj_cfg.get("default_neg_reliability", 0.85)),
-            min_resolution_px=int(obj_cfg.get("min_resolution_px", 128)),
-            blur_laplacian_threshold=float(obj_cfg.get("blur_laplacian_threshold", 25.0)),
+            min_resolution_px=min_res_px,
+            blur_laplacian_threshold=blur_th,
+            quality_degrade_factor=float(obj_cfg.get("quality_degrade_factor", 0.0)),
         )
         self.count_verifier = CountVerifier(
             object_verifier=self.object_verifier,
@@ -118,10 +155,15 @@ class CMCVPipeline:
             mu=float(spa_cfg.get("mu", 0.08)),
             use_geometry_layer=bool(spa_cfg.get("use_geometry_layer", True)),
         )
+        eff_kappa = float(
+            calibrator.fitted_kappa
+            if (calibrator is not None and calibrator.fitted_kappa is not None)
+            else attr_cfg.get("kappa", 12.0)
+        )
         self.attribute_verifier = AttributeVerifier(
             object_verifier=self.object_verifier,
             encoder=attr_encoder,
-            kappa=float(attr_cfg.get("kappa", 12.0)),
+            kappa=eff_kappa,
             gamma_g=float(attr_cfg.get("gamma_g", 0.45)),
             non_exclusive_attributes=set(attr_cfg.get("non_exclusive_attributes", [])),
         )
@@ -134,6 +176,8 @@ class CMCVPipeline:
             approx_eps_abs=float(ocr_cfg.get("approx_eps_abs", 0.5)),
             approx_eps_rel=float(ocr_cfg.get("approx_eps_rel", 0.10)),
             allow_negative_without_anchor=bool(ocr_cfg.get("allow_negative_without_anchor", False)),
+            min_resolution_px=min_res_px,
+            blur_laplacian_threshold=blur_th,
         )
 
         # Stage 3 aggregator & ablation switches
@@ -332,10 +376,23 @@ class CMCVPipeline:
         # Step 5: Single re-verification pass on y_hat_t (ignoring non-factual hedge brackets)
         t_rev = time.perf_counter()
         reverified_results: list[VerificationResult] = []
+        reverification_summary: dict[str, Any] = {
+            "enabled": self.run_reverification,
+            "n_checked": 0,
+            "residual_contradicted": 0,
+            "passed": True,
+        }
         if self.run_reverification and mitigated:
             cleaned_for_recheck = self.mitigator.strip_non_factual_hedges(mitigated)
             if cleaned_for_recheck:
                 _, reverified_results, _ = self.verify_draft(cleaned_for_recheck, pages)
+                residual_c = sum(1 for r in reverified_results if r.verdict == Verdict.CONTRADICTED)
+                reverification_summary = {
+                    "enabled": True,
+                    "n_checked": len(reverified_results),
+                    "residual_contradicted": residual_c,
+                    "passed": residual_c == 0,
+                }
         latencies["stage4_reverify_ms"] = (time.perf_counter() - t_rev) * 1000.0
 
         # Step 6: Update verified-only dialogue history H_t (Eq. 9) and claim ledger
@@ -370,6 +427,7 @@ class CMCVPipeline:
             ledger=list(self.ledger),
             stage_latencies_ms=latencies,
             unaligned_claims=list(self.decomposer.last_unaligned_claims),
+            reverification_summary=reverification_summary,
         )
 
 

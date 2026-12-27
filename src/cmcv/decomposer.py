@@ -51,10 +51,57 @@ COLOR_ATTRS = {
     "brown",
     "pink",
     "cyan",
+    "blonde",
+    "blond",
+    "silver",
+    "gold",
+    "golden",
+    "navy",
+    "maroon",
+    "teal",
+    "beige",
+    "tan",
+    "brunette",
+    "auburn",
 }
 
 STYLE_ATTRS = {"dashed", "dotted", "solid", "striped", "bold", "hollow", "filled"}
 SHAPE_ATTRS = {"circular", "square", "rectangular", "triangular", "round"}
+HAIR_AND_SIZE_ATTRS = {"short", "long", "medium", "curly", "straight", "wavy", "big", "large", "small", "tiny", "tall", "wide", "narrow", "thick", "thin"}
+MATERIAL_ATTRS = {"wooden", "metal", "metallic", "plastic", "glass", "fabric", "leather", "stone", "brick", "paper"}
+EMOTION_ATTRS = {"smiling", "happy", "sad", "angry", "surprised", "neutral"}
+STATE_AND_POSTURE_ATTRS = {
+    "standing",
+    "sitting",
+    "lying",
+    "running",
+    "walking",
+    "open",
+    "closed",
+    "empty",
+    "full",
+    "clean",
+    "dirty",
+    "new",
+    "old",
+    "wet",
+    "dry",
+    "bright",
+    "dark",
+    "dim",
+    "sunny",
+    "cloudy",
+    "rainy",
+    "snowy",
+    "foggy",
+    "day",
+    "night",
+    "sunset",
+    "sunrise",
+    "sleeveless",
+    "long-sleeved",
+    "short-sleeved",
+}
 SUBJECTIVE_ATTRS = {
     "modern",
     "nice",
@@ -65,14 +112,88 @@ SUBJECTIVE_ATTRS = {
     "famous",
     "beautiful",
 }
-ALL_KNOWN_ATTRS = COLOR_ATTRS | STYLE_ATTRS | SHAPE_ATTRS | SUBJECTIVE_ATTRS
+ALL_KNOWN_ATTRS = (
+    COLOR_ATTRS
+    | STYLE_ATTRS
+    | SHAPE_ATTRS
+    | HAIR_AND_SIZE_ATTRS
+    | MATERIAL_ATTRS
+    | EMOTION_ATTRS
+    | STATE_AND_POSTURE_ATTRS
+    | SUBJECTIVE_ATTRS
+)
+
+COLOR_CANONICAL: dict[str, str] = {
+    "grey": "gray",
+    "blond": "blonde",
+    "brunette": "brown",
+    "golden": "gold",
+}
+
+GENERAL_COLOR_GROUP: set[str] = {
+    "red",
+    "blue",
+    "green",
+    "yellow",
+    "orange",
+    "purple",
+    "black",
+    "white",
+    "gray",
+    "brown",
+    "pink",
+    "cyan",
+    "silver",
+    "gold",
+    "beige",
+    "tan",
+    "navy",
+    "maroon",
+    "teal",
+}
+
+HAIR_COLOR_GROUP: set[str] = {
+    "blonde",
+    "brown",
+    "black",
+    "red",
+    "gray",
+    "white",
+    "auburn",
+}
+
+HAIR_ENTITY_TOKENS: set[str] = {"hair", "beard", "mustache", "moustache", "fur", "eyebrow", "eyebrows"}
 
 ATTR_MUTEX_GROUPS: list[set[str]] = [
-    {"red", "blue", "green", "yellow", "orange", "purple", "black", "white", "gray", "brown"},
+    GENERAL_COLOR_GROUP,
     {"dashed", "solid", "dotted"},
-    {"circular", "square", "rectangular", "triangular"},
+    {"circular", "square", "rectangular", "triangular", "round"},
     {"filled", "hollow"},
+    {"short", "long", "medium"},
+    {"curly", "straight", "wavy"},
+    {"large", "small", "medium"},
+    {"big", "small", "tiny"},
+    {"tall", "short"},
+    {"wide", "narrow"},
+    {"thick", "thin"},
+    {"wooden", "metal", "metallic", "plastic", "glass", "fabric", "leather", "stone", "brick", "paper"},
+    {"smiling", "happy", "sad", "angry", "surprised", "neutral"},
+    {"standing", "sitting", "lying", "running", "walking"},
+    {"open", "closed"},
+    {"empty", "full"},
+    {"clean", "dirty"},
+    {"new", "old"},
+    {"wet", "dry"},
+    {"bright", "dark", "dim"},
+    {"sunny", "cloudy", "rainy", "snowy", "foggy"},
+    {"day", "night", "sunset", "sunrise"},
+    {"sleeveless", "long-sleeved", "short-sleeved"},
 ]
+
+OBJECT_CENTERED_FRAME_RE = re.compile(
+    r"\b(?:his|her|their|its|the\s+(?:person|woman|man|driver|subject|player|dog|cat|car)['\u2019]s)\s+(?:left|right|front|back)\b",
+    re.I,
+)
 
 APPROX_MARKERS = re.compile(r"\b(about|roughly|approximately|around|nearly|circa)\b|~", re.I)
 
@@ -87,7 +208,26 @@ NON_VISUAL_CONNECTIVES = (
     "as a result",
     "historically",
     "because of market",
+    "due to market",
+    "caused by",
 )
+
+BARE_SPATIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"\b(?:to\s+the\s+|on\s+the\s+|at\s+the\s+)?left\s+(?:of|side\s+of)\s+(?:the\s+)?(?P<e2>[a-z0-9][a-z0-9\s\-]{0,28}?)(?=$|[.,;]|(?:\s+(?:and|while|but|on\s+page|in\s+fig)\b))",
+            re.I,
+        ),
+        "left-of",
+    ),
+    (
+        re.compile(
+            r"\b(?:to\s+the\s+|on\s+the\s+|at\s+the\s+)?right\s+(?:of|side\s+of)\s+(?:the\s+)?(?P<e2>[a-z0-9][a-z0-9\s\-]{0,28}?)(?=$|[.,;]|(?:\s+(?:and|while|but|on\s+page|in\s+fig)\b))",
+            re.I,
+        ),
+        "right-of",
+    ),
+]
 
 SPATIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
@@ -156,9 +296,20 @@ def parse_page_scope(text: str) -> list[int] | None:
     return pages if pages else None
 
 
-def get_attribute_alternatives(attr: str) -> list[str]:
-    """Return mutually exclusive alternatives A^- for a visual attribute."""
+def canonicalize_attribute(attr: str) -> str:
+    """Normalize common spelling variants (e.g. grey->gray, blond->blonde)."""
     a = attr.lower().strip()
+    return COLOR_CANONICAL.get(a, a)
+
+
+def get_attribute_alternatives(attr: str, entity: str = "") -> list[str]:
+    """Return mutually exclusive alternatives A^- for a visual attribute."""
+    a = canonicalize_attribute(attr)
+    ent_tokens = set(re.findall(r"[a-z]+", entity.lower())) if entity else set()
+    if a in HAIR_COLOR_GROUP and (ent_tokens & HAIR_ENTITY_TOKENS):
+        return sorted(HAIR_COLOR_GROUP - {a})
+    if a in {"blonde", "auburn"}:
+        return sorted(HAIR_COLOR_GROUP - {a})
     for group in ATTR_MUTEX_GROUPS:
         if a in group:
             return sorted(group - {a})
@@ -356,8 +507,8 @@ class RuleBasedDecomposer(BaseDecomposer):
             claim_counter += 1
             return f"c{claim_counter}"
 
-        # Split response into sentence/clause chunks while preserving decimal points (e.g. 4.5)
-        clause_iter = re.finditer(r"(?:[^.,;\n]|(?<=\d)\.(?=\d))+", response)
+        # Split response into sentence/clause chunks while preserving decimals (4.5) and thousands commas (11,228.00)
+        clause_iter = re.finditer(r"(?:[^.,;\n]|(?<=\d)[.,](?=\d))+", response)
         sentence_scope: list[int] | None = None
 
         for clause_match in clause_iter:
@@ -396,8 +547,9 @@ class RuleBasedDecomposer(BaseDecomposer):
             if effective_scope is not None and max_pages is not None:
                 effective_scope = [p for p in effective_scope if 1 <= p <= max_pages] or effective_scope
 
-            cited_pages = local_scope or []
+            cited_pages = list(local_scope) if local_scope else (list(sentence_scope) if sentence_scope else [])
             is_approx = bool(APPROX_MARKERS.search(clause))
+            is_obj_frame = bool(OBJECT_CENTERED_FRAME_RE.search(clause))
 
             # Track spans claimed within this clause so sub-claims stay disjoint
             clause_occupied: list[tuple[int, int]] = []
@@ -437,19 +589,43 @@ class RuleBasedDecomposer(BaseDecomposer):
                             target_entity=e1,
                             secondary_entity=e2,
                             relation=rel_name,
+                            metadata={"object_centered_frame": True} if is_obj_frame else {},
                         )
                     )
                     spatial_matched = True
 
+            # Flag explicit object-centered spatial frame statements so SpatialVerifier returns (0, 0)
+            if not spatial_matched and is_obj_frame:
+                om = OBJECT_CENTERED_FRAME_RE.search(clause)
+                if om is not None:
+                    span = _claim_span_local(om.start(), om.end())
+                    if span is not None:
+                        raw_claims.append(
+                            AtomicClaim(
+                                claim_id=next_id(),
+                                text=response[span[0] : span[1]],
+                                quote=response[span[0] : span[1]],
+                                claim_type=ClaimType.SPA,
+                                span=span,
+                                page_scope=effective_scope,
+                                cited_pages=cited_pages,
+                                target_entity="",
+                                secondary_entity="",
+                                relation="object-centered",
+                                metadata={"object_centered_frame": True},
+                            )
+                        )
+                        spatial_matched = True
+
             # 2. Check OCR / Numeric anchor-value patterns
             ocr_matched = False
             ocr_patterns = [
-                # e.g., "the 2023 value is 4.5" or "Revenue in 2024 is $12.5M"
+                # e.g., "the 2023 value is 4.5" or "Revenue in 2024 is $12.5M" or "Personnel is $11,228.00"
                 re.compile(
                     r"(?:^|\b(?:and|while|but)\s+)?\b(?:the\s+)?(?P<anchor>(?!and\b|while\b|but\b)[A-Za-z0-9][A-Za-z0-9\s\-]{1,35}?)\s+"
                     r"(?:value\s+)?(?:is|was|equals?|:)\s*"
                     r"(?:(?:about|roughly|approximately|around|nearly)\s+|~\s*)?"
-                    r"(?P<val>[$€£¥]?\s*-?\d+(?:[.,]\d+)?\s*(?:%|k|K|m|M|b|B|million|billion|thousand)?)(?=$|[\s.,;!?])",
+                    r"(?P<val>[$€£¥]?\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|k|K|m|M|b|B|million|billion|thousand)?)(?=$|[\s.,;!?])",
                     re.I,
                 ),
                 # e.g., "labeled 'Total' with value 420" or "reads '420'"
@@ -501,8 +677,12 @@ class RuleBasedDecomposer(BaseDecomposer):
                     )
                     ocr_matched = True
 
+            # Extract attribute alternative canonicalization consistently
             if spatial_matched or ocr_matched:
-                continue
+                # Allow non-overlapping count/object/attribute claims in the same clause (e.g. "the 2023 value is 4.5 and there are 3 red bars")
+                remaining_has_and = bool(re.search(r"\b(?:and|while|but)\b", clause, re.I))
+                if not remaining_has_and:
+                    continue
 
             # 3. Check Count + optional Attribute + Entity patterns
             # e.g., "three blue bars", "4 red circles", "two dogs"
@@ -514,25 +694,40 @@ class RuleBasedDecomposer(BaseDecomposer):
                 re.I,
             )
             cnt_matched = False
-            for m in cnt_pat.finditer(clause):
+            last_cnt_entity = ""
+            pos = 0
+            while True:
+                m = cnt_pat.search(clause, pos)
+                if m is None:
+                    break
+                # Never treat page/figure indices (e.g. "on page 2 shows three ...") as object counts!
+                prefix = clause[: m.start("num")]
+                if re.search(r"\b(?:pages?|figs?\.?|figures?|turns?|sections?|tables?|eqs?\.?|equations?)\s+$", prefix, re.I):
+                    pos = m.end("num")
+                    continue
                 num_str = m.group("num").lower()
                 count_val = NUMBER_WORDS[num_str] if num_str in NUMBER_WORDS else int(num_str)
-                attr_val = (m.group("attr") or "").lower().strip()
+                attr_val = canonicalize_attribute(m.group("attr") or "")
                 ent_raw = m.group("ent").strip()
                 # Strip trailing prepositions/page references from entity
                 ent_clean = re.split(
-                    r"\s+(?:and|or|but|while|on|in|at|with|that|which|is|are|was|were)\b",
+                    r"\s+(?:and|or|but|while|on|in|at|with|that|which|is|are|was|were|left|right|above|below|inside)\b",
                     ent_raw,
                     maxsplit=1,
                     flags=re.I,
                 )[0].strip()
-                if not ent_clean or ent_clean.lower() in {"page", "pages", "figure", "fig", "percent"}:
+                if not ent_clean or ent_clean.lower().split()[0] in {
+                    "page", "pages", "figure", "fig", "percent", "shows", "show", "has", "have", "contains", "depicts",
+                }:
+                    pos = m.end("num")
                     continue
+                pos = m.end()
 
                 # Claim span for count word/digit alone so Stage 4 replaces just the count!
                 cnt_span = _claim_span_local(m.start("num"), m.end("num"))
                 if cnt_span is not None:
                     full_ent = f"{attr_val} {ent_clean}".strip() if attr_val else ent_clean
+                    last_cnt_entity = ent_clean
                     raw_claims.append(
                         AtomicClaim(
                             claim_id=next_id(),
@@ -564,9 +759,36 @@ class RuleBasedDecomposer(BaseDecomposer):
                                 cited_pages=cited_pages,
                                 target_entity=ent_clean,
                                 attribute=attr_val,
-                                attribute_alternatives=get_attribute_alternatives(attr_val),
+                                attribute_alternatives=get_attribute_alternatives(attr_val, entity=ent_clean),
                             )
                         )
+
+            # Support paper Section 4.1 example: "the chart on page 2 shows three blue bars left of the legend"
+            if cnt_matched and not spatial_matched and last_cnt_entity:
+                for b_pat, b_rel in BARE_SPATIAL_PATTERNS:
+                    for bm in b_pat.finditer(clause):
+                        span = _claim_span_local(bm.start(), bm.end())
+                        if span is None:
+                            continue
+                        e2 = self._clean_entity(bm.group("e2"))
+                        if not e2:
+                            continue
+                        raw_claims.append(
+                            AtomicClaim(
+                                claim_id=next_id(),
+                                text=f"{last_cnt_entity} is {b_rel} {e2}",
+                                quote=response[span[0] : span[1]],
+                                claim_type=ClaimType.SPA,
+                                span=span,
+                                page_scope=effective_scope,
+                                cited_pages=cited_pages,
+                                target_entity=last_cnt_entity,
+                                secondary_entity=e2,
+                                relation=b_rel,
+                                metadata={"object_centered_frame": True} if is_obj_frame else {},
+                            )
+                        )
+                        spatial_matched = True
 
             if cnt_matched:
                 continue
@@ -582,7 +804,7 @@ class RuleBasedDecomposer(BaseDecomposer):
             attr_matched = False
             for m in attr_pred_pat.finditer(clause):
                 ent = self._clean_entity(m.group("ent"))
-                attr = m.group("attr").lower().strip()
+                attr = canonicalize_attribute(m.group("attr"))
                 span = _claim_span_local(m.start("attr"), m.end("attr"))
                 if span is not None and ent:
                     raw_claims.append(
@@ -596,7 +818,7 @@ class RuleBasedDecomposer(BaseDecomposer):
                             cited_pages=cited_pages,
                             target_entity=ent,
                             attribute=attr,
-                            attribute_alternatives=get_attribute_alternatives(attr),
+                            attribute_alternatives=get_attribute_alternatives(attr, entity=ent),
                         )
                     )
                     attr_matched = True
@@ -611,7 +833,7 @@ class RuleBasedDecomposer(BaseDecomposer):
                 )
                 for m in wear_attr_pat.finditer(clause):
                     ent = self._clean_entity(m.group("ent"))
-                    attr = m.group("attr").lower().strip()
+                    attr = canonicalize_attribute(m.group("attr"))
                     span = _claim_span_local(m.start("attr"), m.end("attr"))
                     if span is not None and ent:
                         raw_claims.append(
@@ -625,7 +847,7 @@ class RuleBasedDecomposer(BaseDecomposer):
                                 cited_pages=cited_pages,
                                 target_entity=ent,
                                 attribute=attr,
-                                attribute_alternatives=get_attribute_alternatives(attr),
+                                attribute_alternatives=get_attribute_alternatives(attr, entity=ent),
                             )
                         )
                         attr_matched = True
@@ -760,9 +982,10 @@ class OpenAICompatibleDecomposer(BaseDecomposer):
             if scope is not None and max_pages is not None:
                 scope = [int(p) for p in scope if 1 <= int(p) <= max_pages] or None
 
-            attr = str(item.get("attribute", "")).lower().strip()
+            attr = canonicalize_attribute(str(item.get("attribute", "")))
+            target_ent = str(item.get("target_entity", ""))
             alts = item.get("attribute_alternatives") or (
-                get_attribute_alternatives(attr) if attr else []
+                get_attribute_alternatives(attr, entity=target_ent) if attr else []
             )
 
             aligned.append(
@@ -773,8 +996,8 @@ class OpenAICompatibleDecomposer(BaseDecomposer):
                     claim_type=ctype,
                     span=span,
                     page_scope=scope,
-                    cited_pages=parse_page_scope(quote) or [],
-                    target_entity=str(item.get("target_entity", "")),
+                    cited_pages=parse_page_scope(quote) or (list(scope) if scope else []),
+                    target_entity=target_ent,
                     secondary_entity=str(item.get("secondary_entity", "")),
                     relation=str(item.get("relation", "")),
                     attribute=attr,
@@ -813,6 +1036,79 @@ class OpenAICompatibleDecomposer(BaseDecomposer):
             data = json.loads(resp.read().decode("utf-8"))
         content = data["choices"][0]["message"]["content"]
         parsed = json.loads(content)
+        return self.align_structured_claims(
+            response, parsed.get("claims", []), max_pages=max_pages
+        )
+
+
+class HuggingFaceDecomposer(OpenAICompatibleDecomposer):
+    """Decoupled local instruction-tuned Stage 1 decomposer D using HuggingFace Transformers."""
+
+    def __init__(
+        self,
+        model: str = "Qwen/Qwen2.5-1.5B-Instruct",
+        device: str = "auto",
+        fuzzy_threshold: float = 0.85,
+        max_new_tokens: int = 512,
+    ) -> None:
+        super().__init__(model=model, fuzzy_threshold=fuzzy_threshold)
+        self.device = device
+        self.max_new_tokens = max_new_tokens
+        self._hf_model: Any = None
+        self._tokenizer: Any = None
+
+    def _ensure_loaded(self) -> None:
+        if self._hf_model is not None:
+            return
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        dev = ("cuda" if torch.cuda.is_available() else "cpu") if self.device == "auto" else self.device
+        self._tokenizer = AutoTokenizer.from_pretrained(self.model)
+        dtype = torch.bfloat16 if "cuda" in dev else torch.float32
+        self._hf_model = AutoModelForCausalLM.from_pretrained(
+            self.model,
+            torch_dtype=dtype,
+        ).to(dev).eval()
+        self.device = dev
+
+    @staticmethod
+    def _extract_json_block(raw_text: str) -> dict[str, Any]:
+        text = raw_text.strip()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", text, re.DOTALL)
+            if not m:
+                return {"claims": []}
+            try:
+                return json.loads(m.group(0))
+            except json.JSONDecodeError:
+                return {"claims": []}
+
+    def decompose(self, response: str, max_pages: int | None = None) -> list[AtomicClaim]:
+        if not response or not response.strip():
+            return []
+        self._ensure_loaded()
+        import torch
+
+        messages = [
+            {"role": "system", "content": self.SYSTEM_PROMPT},
+            {"role": "user", "content": response},
+        ]
+        prompt = self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self._tokenizer([prompt], return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            out_ids = self._hf_model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+            )
+        trimmed = out_ids[:, inputs.input_ids.shape[1] :]
+        content = self._tokenizer.batch_decode(trimmed, skip_special_tokens=True)[0]
+        parsed = self._extract_json_block(content)
         return self.align_structured_claims(
             response, parsed.get("claims", []), max_pages=max_pages
         )

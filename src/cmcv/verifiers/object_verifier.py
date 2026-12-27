@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any
 
 from cmcv.cache import PageCache, compute_image_hash
@@ -45,16 +46,40 @@ def _resolve_device(device: str | None) -> str:
         return "cpu"
 
 
+def estimate_class_negative_reliability(
+    detected_flags: list[bool],
+    gold_present: list[bool],
+    default_rho: float = 0.85,
+) -> float:
+    """Estimate rho_ij as class-wise recall at the detector operating point on calibration data."""
+    pos_total = sum(1 for g in gold_present if g)
+    if pos_total == 0:
+        return default_rho
+    tp = sum(1 for d, g in zip(detected_flags, gold_present, strict=True) if d and g)
+    return float(max(0.0, min(1.0, tp / pos_total)))
+
+
+def calibrate_gdino_confidence(
+    raw_score: float,
+    midpoint: float = 0.42,
+    slope: float = 10.0,
+) -> float:
+    """Map raw GroundingDINO scores to calibrated Bernoulli presence probabilities for Eq. 2 DP."""
+    z = slope * (float(raw_score) - midpoint)
+    return float(1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, z)))))
+
+
 class GroundingDINODetector:
     """Open-vocabulary Grounding DINO detector (supports CPU and CUDA via `cmcv[gpu]`)."""
 
-    version = "grounding-dino-v1"
+    version = "grounding-dino-v2"
 
     def __init__(
         self,
         model_name: str | None = None,
         device: str | None = "auto",
         default_threshold: float = 0.28,
+        calibrate_scores: bool = False,
     ) -> None:
         self.device = _resolve_device(device)
         if model_name is None or model_name == "auto":
@@ -66,6 +91,7 @@ class GroundingDINODetector:
         else:
             self.model_name = model_name
         self.default_threshold = default_threshold
+        self.calibrate_scores = calibrate_scores
         self._processor: Any = None
         self._model: Any = None
 
@@ -91,7 +117,7 @@ class GroundingDINODetector:
                 .to(self.device)
                 .eval()
             )
-        except Exception:
+        except OSError:
             self._processor = AutoProcessor.from_pretrained(self.model_name)
             self._model = (
                 AutoModelForZeroShotObjectDetection.from_pretrained(self.model_name)
@@ -153,6 +179,7 @@ class GroundingDINODetector:
         boxes: list[BoundingBox] = []
         for score, box, label in zip(scores, raw_boxes, labels, strict=False):
             x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+            conf = calibrate_gdino_confidence(float(score)) if self.calibrate_scores else float(score)
             boxes.append(
                 BoundingBox(
                     x1=max(0.0, min(1.0, x1 / w)),
@@ -160,7 +187,7 @@ class GroundingDINODetector:
                     x2=max(0.0, min(1.0, x2 / w)),
                     y2=max(0.0, min(1.0, y2 / h)),
                     label=str(label).strip(),
-                    confidence=float(score),
+                    confidence=conf,
                     page_idx=page.page_idx,
                 )
             )
@@ -188,7 +215,7 @@ class GroundingDINODetector:
 class HybridObjectDetector:
     """Routes chart/synthetic primitives to CPUObjectDetector and semantic objects to GroundingDINO."""
 
-    version = "hybrid-gdino-cpu-v1"
+    version = "hybrid-gdino-cpu-v2"
 
     def __init__(
         self,
@@ -203,16 +230,11 @@ class HybridObjectDetector:
             return self.cpu.detect(page, entity_query)
 
         tokens = set(entity_query.lower().split())
-        if tokens & _CHART_PRIMITIVE_TOKENS:
-            cpu_boxes = self.cpu.detect(page, entity_query)
-            if cpu_boxes or "dashed" in tokens or "trend" in tokens:
-                return cpu_boxes
+        is_synthetic = page.metadata.get("scene_type") == "synthetic"
+        if is_synthetic:
+            return self.cpu.detect(page, entity_query)
 
-        if tokens & _GEOMETRIC_SHAPE_TOKENS:
-            cpu_boxes = self.cpu.detect(page, entity_query)
-            if cpu_boxes:
-                return cpu_boxes
-
+        # Route thin dashed trend lines on chart images to CPU fallback only if GroundingDINO misses
         gdino_boxes = self.gdino.detect(page, entity_query)
         if gdino_boxes:
             ordered = sorted(gdino_boxes, key=lambda b: b.confidence, reverse=True)
@@ -222,6 +244,8 @@ class HybridObjectDetector:
                     continue
                 kept.append(cand)
             return kept
+        if tokens & {"dashed", "trend"}:
+            return self.cpu.detect(page, entity_query)
         return []
 
 
@@ -239,6 +263,7 @@ class ObjectVerifier(BaseVerifier):
         class_neg_reliability: dict[str, float] | None = None,
         min_resolution_px: int = 128,
         blur_laplacian_threshold: float = 25.0,
+        quality_degrade_factor: float = 0.0,
     ) -> None:
         self.detector = detector or CPUObjectDetector()
         self.cache = cache
@@ -247,20 +272,33 @@ class ObjectVerifier(BaseVerifier):
         self.class_neg_reliability = class_neg_reliability or {}
         self.min_resolution_px = min_resolution_px
         self.blur_laplacian_threshold = blur_laplacian_threshold
+        self.quality_degrade_factor = max(0.0, min(1.0, quality_degrade_factor))
 
     def detect_entity(self, page: PageEvidence, entity: str) -> list[BoundingBox]:
-        """Detect boxes for `entity`, consulting index-time PageCache first."""
+        """Detect boxes for `entity`, consulting index-time PageCache first.
+
+        Thresholds raw detector scores directly inside the detector (when supported) so
+        downstream calibration never causes double-thresholding drop-outs.
+        """
         img = page.load_image()
         page_hash = compute_image_hash(img)
         det_ver = getattr(self.detector, "version", "det")
-        cache_entity = f"{det_ver}:{entity}"
+        cache_entity = f"{det_ver}:t{self.box_threshold:.3f}:{entity}"
         if self.cache is not None and not page.metadata.get("gt_detections"):
             cached = self.cache.get_boxes(page_hash, cache_entity)
             if cached is not None:
                 return [b.model_copy(update={"page_idx": page.page_idx}) for b in cached]
 
-        boxes = self.detector.detect(page, entity)
-        filtered = [b for b in boxes if b.confidence >= self.box_threshold]
+        det_sig = inspect.signature(self.detector.detect)
+        if "box_threshold" in det_sig.parameters:
+            boxes = self.detector.detect(page, entity, box_threshold=self.box_threshold)
+        else:
+            boxes = self.detector.detect(page, entity)
+        # Only re-filter when detector returns raw (uncalibrated) scores
+        if getattr(self.detector, "calibrate_scores", False):
+            filtered = list(boxes)
+        else:
+            filtered = [b for b in boxes if b.confidence >= self.box_threshold]
         if self.cache is not None and not page.metadata.get("gt_detections"):
             self.cache.put_boxes(page_hash, cache_entity, filtered)
         return filtered
@@ -269,9 +307,9 @@ class ObjectVerifier(BaseVerifier):
         base_rho = float(
             self.class_neg_reliability.get(entity.lower().strip(), self.default_neg_reliability)
         )
-        # Quality degradation suppresses absence-based refutation reliability
+        # Quality degradation reduces absence-based refutation reliability (default 0.0 per config)
         if quality.get("is_degraded", False) or page.quality_flags.get("degraded", False):
-            return 0.0
+            return max(0.0, min(1.0, base_rho * self.quality_degrade_factor))
         return max(0.0, min(1.0, base_rho))
 
     def verify_page(self, claim: AtomicClaim, page: PageEvidence) -> VerifierEvidence:

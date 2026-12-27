@@ -3,9 +3,39 @@
 from PIL import Image
 
 from cmcv.analyzer import DetectedObjectInfo, extract_question_entities, render_annotated_image
-from cmcv.decomposer import RuleBasedDecomposer
+from cmcv.decomposer import RuleBasedDecomposer, get_attribute_alternatives
 from cmcv.pipeline import resolve_verifier_backend
 from cmcv.schemas import BoundingBox, ClaimType
+from cmcv.verifiers.count_verifier import poisson_binomial_pmf
+from cmcv.verifiers.object_verifier import calibrate_gdino_confidence
+
+
+def test_expanded_attribute_mutex_groups() -> None:
+    assert "brown" in get_attribute_alternatives("black")
+    assert "long" in get_attribute_alternatives("short")
+    assert "metal" in get_attribute_alternatives("wooden")
+    assert "sad" in get_attribute_alternatives("smiling")
+    assert "closed" in get_attribute_alternatives("open")
+    assert "sitting" in get_attribute_alternatives("standing")
+
+    dec = RuleBasedDecomposer()
+    c_hair = dec.decompose("The girl has black hair colour.")
+    assert len(c_hair) == 1
+    assert c_hair[0].target_entity == "hair"
+    assert c_hair[0].attribute == "black"
+    assert "brown" in c_hair[0].attribute_alternatives
+
+
+def test_gdino_confidence_calibration_count_idempotence() -> None:
+    # Weak borderline raw detections stay low
+    assert calibrate_gdino_confidence(0.30) < 0.30
+    assert calibrate_gdino_confidence(0.35) < 0.40
+    # Two strong cartoon/photo detections (0.67, 0.665) calibrate so P(N=2) >= 0.55 (Supported)
+    p1 = calibrate_gdino_confidence(0.67)
+    p2 = calibrate_gdino_confidence(0.665)
+    pmf = poisson_binomial_pmf([p1, p2])
+    assert pmf[2] >= 0.55
+    assert int(pmf.argmax()) == 2
 
 
 def test_decomposer_natural_color_phrases() -> None:

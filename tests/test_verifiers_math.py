@@ -82,8 +82,8 @@ def test_count_verifier_nms_crowding_and_multipage_convolution() -> None:
             (2, "bar"): [BoundingBox(x1=0.5, y1=0.5, x2=0.6, y2=0.6, confidence=0.9)],
         }
     )
-    # Give page 1 and page 2 distinct visuals so dedup keeps both
-    p1 = PageEvidence(page_id="p1", page_idx=1, image=Image.new("RGB", (200, 200), (255, 255, 255)))
+    # Give page 1 and page 2 distinct sharp visuals so dedup keeps both and quality passes
+    p1 = _blank_page(1, size=(200, 200))
     img2 = Image.new("RGB", (200, 200), (255, 255, 255))
     img2.paste((20, 40, 200), (20, 20, 160, 160))
     p2 = PageEvidence(page_id="p2", page_idx=2, image=img2)

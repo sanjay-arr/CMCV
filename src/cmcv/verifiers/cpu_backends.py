@@ -6,7 +6,6 @@ so unit tests, the Table 4 worked example, and the local benchmark run without G
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import numpy as np
@@ -717,7 +716,3 @@ def compute_cosine_embedding_similarity(a: np.ndarray, b: np.ndarray) -> float:
     if denom <= 1e-12:
         return 0.0
     return float(np.dot(a, b) / denom)
-
-
-def _unused_math_helper() -> float:  # pragma: no cover
-    return math.pi

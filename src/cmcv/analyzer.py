@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,58 @@ from cmcv.schemas import BoundingBox, OCRToken, PageEvidence
 from cmcv.verifiers.attribute_verifier import CLIPAttributeEncoder
 from cmcv.verifiers.count_verifier import nms_boxes
 from cmcv.verifiers.cpu_backends import assess_page_quality, load_ocr_backend
-from cmcv.verifiers.object_verifier import GroundingDINODetector
+from cmcv.verifiers.object_verifier import GroundingDINODetector, _resolve_device
+
+logger = logging.getLogger(__name__)
+_BLIP_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+
+class BLIPVQAModel:
+    """Open-ended local Vision Question-Answering model (`Salesforce/blip-vqa-base`)."""
+
+    version = "blip-vqa-base-v1"
+
+    def __init__(
+        self,
+        model_name: str = "Salesforce/blip-vqa-base",
+        device: str | None = "auto",
+    ) -> None:
+        self.model_name = model_name
+        self.device = _resolve_device(device)
+        self._processor: Any = None
+        self._model: Any = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        cache_key = (self.model_name, self.device)
+        if cache_key in _BLIP_CACHE:
+            self._processor, self._model = _BLIP_CACHE[cache_key]
+            return
+        from transformers import BlipForQuestionAnswering, BlipProcessor
+
+        try:
+            proc = BlipProcessor.from_pretrained(self.model_name, local_files_only=True)
+            model = BlipForQuestionAnswering.from_pretrained(
+                self.model_name, local_files_only=True
+            ).to(self.device).eval()
+        except Exception:
+            proc = BlipProcessor.from_pretrained(self.model_name)
+            model = BlipForQuestionAnswering.from_pretrained(self.model_name).to(self.device).eval()
+        _BLIP_CACHE[cache_key] = (proc, model)
+        self._processor, self._model = proc, model
+
+    def answer(self, image: Image.Image, question: str, max_new_tokens: int = 24) -> str:
+        """Answer an arbitrary natural-language question about `image`."""
+        self._ensure_loaded()
+        import torch
+
+        inputs = self._processor(image.convert("RGB"), question.strip(), return_tensors="pt").to(
+            self.device
+        )
+        with torch.no_grad():
+            out_ids = self._model.generate(**inputs, max_new_tokens=max_new_tokens)
+        return str(self._processor.decode(out_ids[0], skip_special_tokens=True)).strip()
 
 DEFAULT_SCENE_LABELS: list[str] = [
     "photograph of a person",
@@ -187,11 +239,13 @@ class ImageAnalyzer:
         detector: GroundingDINODetector | None = None,
         clip_encoder: CLIPAttributeEncoder | None = None,
         ocr_backend: Any | None = None,
+        vqa_model: BLIPVQAModel | None = None,
         box_threshold: float = 0.35,
     ) -> None:
         self.detector = detector or GroundingDINODetector(default_threshold=box_threshold)
         self.clip = clip_encoder or CLIPAttributeEncoder()
         self.ocr = ocr_backend or load_ocr_backend(prefer_rapid=True)
+        self.vqa = vqa_model or BLIPVQAModel()
         self.box_threshold = box_threshold
 
     @staticmethod
@@ -288,7 +342,7 @@ class ImageAnalyzer:
             boxes = self._filter_same_label_nested(self._detect_group(page, norm_q))
             if boxes:
                 best = max(boxes, key=lambda b: b.confidence)
-                sims = self.clip.score_attributes(img, best, ANALYZER_COLORS)
+                sims = self.clip.score_attributes(img, best, ANALYZER_COLORS, entity=best.label)
                 best_color = max(sims.items(), key=lambda kv: kv[1])[0]
                 return f"The {best.label} is {best_color}."
 
@@ -307,6 +361,14 @@ class ImageAnalyzer:
             tokens = self.ocr.recognize(page)
             txt = " | ".join(t.text for t in tokens if t.text.strip())
             return txt if txt else "No readable text was detected."
+
+        # General open-ended question answering via BLIP-VQA
+        try:
+            ans = self.vqa.answer(img, question)
+            if ans:
+                return ans
+        except Exception as exc:
+            logger.warning("BLIP-VQA fallback triggered after error: %s", exc)
 
         rep, _ = self.analyze(img, question=question)
         return rep.answer or rep.summary
@@ -372,7 +434,7 @@ class ImageAnalyzer:
         for b in final_boxes[:25]:
             lbl = b.label.strip().lower() or "object"
             counts[lbl] = counts.get(lbl, 0) + 1
-            sims = self.clip.score_attributes(img, b, ANALYZER_COLORS)
+            sims = self.clip.score_attributes(img, b, ANALYZER_COLORS, entity=lbl)
             # Softmax with CLIP temperature 100
             best_color = max(sims.items(), key=lambda kv: kv[1])[0]
             # Compute probability margin for best color
@@ -418,7 +480,15 @@ class ImageAnalyzer:
             question=question,
         )
         if question:
-            report.answer = self._answer_from_report(question, report, q_entities)
+            ans = self._answer_from_report(question, report, q_entities)
+            if ans == report.summary:
+                try:
+                    vqa_ans = self.vqa.answer(img, question)
+                    if vqa_ans:
+                        ans = vqa_ans
+                except Exception as exc:
+                    logger.warning("BLIP-VQA answer unavailable: %s", exc)
+            report.answer = ans
 
         annotated = render_annotated_image(img, detections, ocr_tokens)
         return report, annotated

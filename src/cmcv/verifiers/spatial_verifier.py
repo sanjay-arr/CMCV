@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from cmcv.schemas import AtomicClaim, BoundingBox, CauseTag, PageEvidence, VerifierEvidence
 from cmcv.verifiers.base import BaseVerifier
+from cmcv.verifiers.cpu_backends import assess_page_quality
 from cmcv.verifiers.object_verifier import ObjectVerifier
 
 OPPOSITE_RELATIONS: dict[str, str] = {
@@ -53,11 +54,33 @@ class SpatialVerifier(BaseVerifier):
         self.use_geometry_layer = use_geometry_layer
 
     def verify_page(self, claim: AtomicClaim, page: PageEvidence) -> VerifierEvidence:
+        if claim.metadata.get("object_centered_frame"):
+            return self.unjudgeable(
+                page.page_idx,
+                CauseTag.AMBIGUOUS_GEOMETRY,
+                self.version,
+                details={"reason": "object_centered_frame_not_supported"},
+            )
+
         e1 = claim.target_entity.strip()
         e2 = claim.secondary_entity.strip()
         rel = claim.relation.strip().lower()
         if not e1 or not e2 or not rel:
             return self.unjudgeable(page.page_idx, CauseTag.AMBIGUOUS_GEOMETRY, self.version)
+
+        img = page.load_image()
+        quality = assess_page_quality(
+            img,
+            min_resolution_px=self.object_verifier.min_resolution_px,
+            blur_threshold=self.object_verifier.blur_laplacian_threshold,
+        )
+        if bool(quality["is_degraded"] or page.quality_flags.get("degraded", False)):
+            return self.unjudgeable(
+                page.page_idx,
+                CauseTag.QUALITY_DEGRADED,
+                self.version,
+                details={"quality": quality},
+            )
 
         boxes1 = self.object_verifier.detect_entity(page, e1)
         boxes2 = self.object_verifier.detect_entity(page, e2)
@@ -69,6 +92,8 @@ class SpatialVerifier(BaseVerifier):
                 details={"found_e1": len(boxes1), "found_e2": len(boxes2)},
             )
 
+        strong1 = [b for b in boxes1 if b.confidence >= self.gamma_g]
+        strong2 = [b for b in boxes2 if b.confidence >= self.gamma_g]
         b1 = max(boxes1, key=lambda b: b.confidence)
         b2 = max(boxes2, key=lambda b: b.confidence)
         g1 = float(b1.confidence)
@@ -107,6 +132,24 @@ class SpatialVerifier(BaseVerifier):
                 details={"relation": rel, "reason": "non_image_frame_relation"},
             )
 
+        # Check multi-instance ambiguity: if multiple high-conf instances disagree in sign, abstain
+        ambiguous_multi = False
+        if len(strong1) > 1 or len(strong2) > 1:
+            signs = set()
+            for ca in strong1[:5]:
+                for cb in strong2[:5]:
+                    m_ab = compute_spatial_margin(ca, cb, rel, scale_d=1.0)
+                    if m_ab is not None and abs(m_ab) >= self.mu:
+                        signs.add(1 if m_ab > 0 else -1)
+            if len(signs) > 1:
+                ambiguous_multi = True
+                return self.unjudgeable(
+                    page.page_idx,
+                    CauseTag.AMBIGUOUS_GEOMETRY,
+                    self.version,
+                    details={"reason": "conflicting_multi_instance_relations", "g1": g1, "g2": g2},
+                )
+
         # Dead zone |m_r| < mu returns (0.0, 0.0)
         if abs(margin) < self.mu:
             return self.unjudgeable(
@@ -132,5 +175,5 @@ class SpatialVerifier(BaseVerifier):
             replacement_value=replacement,
             replacement_confidence=sigma_minus,
             verifier_version=self.version,
-            details={"margin": margin, "mu": self.mu, "g1": g1, "g2": g2},
+            details={"margin": margin, "mu": self.mu, "g1": g1, "g2": g2, "ambiguous_multi": ambiguous_multi},
         )

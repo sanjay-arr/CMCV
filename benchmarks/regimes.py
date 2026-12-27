@@ -48,6 +48,7 @@ def _build_runtime_components(
 def run_r1_pope_chair(
     data_dir: Path,
     use_gpu: bool = False,
+    use_oracle_detections: bool = False,
     max_samples: int | None = None,
 ) -> dict[str, Any]:
     """Regime R1: Object & attribute hallucination evaluation (POPE / CHAIR)."""
@@ -59,19 +60,20 @@ def run_r1_pope_chair(
 
     records = _load_records(manifest)[:max_samples]
     retriever, generator, cfg = _build_runtime_components(use_gpu=use_gpu)
+    pipe = CMCVPipeline(config=cfg, retriever=retriever, generator=generator)
     preds: list[Verdict] = []
     golds: list[Verdict] = []
     confs: list[float] = []
 
     for idx, rec in enumerate(records, start=1):
         img_path = data_dir / str(rec["image"])
+        meta = {"gt_detections": rec.get("detections", [])} if use_oracle_detections else {}
         page = PageEvidence(
             page_id=str(rec.get("id", idx)),
             page_idx=1,
             image_path=str(img_path),
-            metadata={"gt_detections": rec.get("detections", [])},
+            metadata=meta,
         )
-        pipe = CMCVPipeline(config=cfg, retriever=retriever, generator=generator)
         draft = rec.get("draft_response")
         if draft is None and generator is None:
             draft = f"There is a {rec.get('object', 'object')} on page 1."
@@ -87,12 +89,15 @@ def run_r1_pope_chair(
         golds.append(Verdict.SUPPORTED if label_str in {"yes", "supported", "true", "1"} else Verdict.CONTRADICTED)
 
     metrics = summarize_claim_metrics(preds, golds, confidences=confs)
-    return {"regime": "R1_POPE_CHAIR", "n_samples": len(records), "metrics": metrics}
+    yes_ratio = sum(1 for p in preds if p == Verdict.SUPPORTED) / max(1, len(preds))
+    metrics["yes_ratio"] = yes_ratio
+    return {"regime": "R1_POPE_CHAIR", "n_samples": len(records), "use_oracle_detections": use_oracle_detections, "metrics": metrics}
 
 
 def run_r2_hallusionbench(
     data_dir: Path,
     use_gpu: bool = False,
+    use_oracle_detections: bool = False,
     max_samples: int | None = None,
 ) -> dict[str, Any]:
     """Regime R2: Spatial, count, and subtle edit verification (HallusionBench)."""
@@ -101,20 +106,23 @@ def run_r2_hallusionbench(
         raise FileNotFoundError(f"Expected hallusion_bench.json in {data_dir}")
     records = _load_records(manifest)[:max_samples]
     retriever, generator, cfg = _build_runtime_components(use_gpu=use_gpu)
+    pipe = CMCVPipeline(config=cfg, retriever=retriever, generator=generator)
     preds: list[Verdict] = []
     golds: list[Verdict] = []
     confs: list[float] = []
 
     for idx, rec in enumerate(records, start=1):
         img_path = data_dir / str(rec["filename"])
+        meta = {"gt_detections": rec.get("detections", [])} if use_oracle_detections else {}
         page = PageEvidence(
             page_id=str(rec.get("id", idx)),
             page_idx=1,
             image_path=str(img_path),
-            metadata={"gt_detections": rec.get("detections", [])},
+            metadata=meta,
         )
-        pipe = CMCVPipeline(config=cfg, retriever=retriever, generator=generator)
-        draft = str(rec.get("draft_response") or rec.get("question", ""))
+        draft = rec.get("draft_response")
+        if draft is None and generator is None:
+            raise ValueError(f"HallusionBench record {rec.get('id', idx)} lacks 'draft_response' and no generator is attached.")
         turn = pipe.run_turn(query=str(rec.get("question", "")), evidence_pages=[page], draft_response=draft)
         if turn.verification_results:
             vr = turn.verification_results[0]
@@ -128,6 +136,7 @@ def run_r2_hallusionbench(
     return {
         "regime": "R2_HallusionBench",
         "n_samples": len(records),
+        "use_oracle_detections": use_oracle_detections,
         "metrics": summarize_claim_metrics(preds, golds, confidences=confs),
     }
 
@@ -137,6 +146,7 @@ def run_r3_docvqa_multipage(
     k_values: tuple[int, ...] = (1, 3, 6, 10),
     gold_removed: bool = False,
     use_gpu: bool = False,
+    ablation_name: str | None = None,
     seed: int = 42,
     max_samples: int | None = None,
 ) -> dict[str, Any]:
@@ -146,7 +156,8 @@ def run_r3_docvqa_multipage(
         raise FileNotFoundError(f"Expected docvqa.json in {data_dir}")
     records = _load_records(manifest)[:max_samples]
     rng = random.Random(seed)
-    retriever, generator, cfg = _build_runtime_components(use_gpu=use_gpu)
+    retriever, generator, cfg = _build_runtime_components(use_gpu=use_gpu, ablation_name=ablation_name)
+    pipe = CMCVPipeline(config=cfg, ablation_name=ablation_name, retriever=retriever, generator=generator)
 
     all_pages = [
         PageEvidence(
@@ -162,6 +173,7 @@ def run_r3_docvqa_multipage(
     for k in k_values:
         preds: list[Verdict] = []
         golds: list[Verdict] = []
+        confs: list[float] = []
         for idx, rec in enumerate(records):
             gold_page = all_pages[idx].model_copy(update={"page_idx": 1})
             distractor_pool = [p for j, p in enumerate(all_pages) if j != idx]
@@ -174,14 +186,24 @@ def run_r3_docvqa_multipage(
                 pool = [p.model_copy(update={"page_idx": p_i}) for p_i, p in enumerate(chosen, start=1)]
                 gold_v = Verdict(rec.get("gold_verdict", Verdict.SUPPORTED.value))
 
-            pipe = CMCVPipeline(config=cfg, retriever=retriever, generator=generator)
             draft = str(rec.get("draft_response") or f"The total value is {rec.get('answer', '')}.")
             turn = pipe.run_turn(query=str(rec.get("question", "")), evidence_pages=pool, draft_response=draft)
-            preds.append(turn.verification_results[0].verdict if turn.verification_results else Verdict.UNVERIFIABLE)
+            if turn.verification_results:
+                vr = turn.verification_results[0]
+                preds.append(vr.verdict)
+                confs.append(max(vr.s_plus, vr.s_minus))
+            else:
+                preds.append(Verdict.UNVERIFIABLE)
+                confs.append(0.0)
             golds.append(gold_v)
-        by_k[k] = summarize_claim_metrics(preds, golds)
+        by_k[k] = summarize_claim_metrics(preds, golds, confidences=confs)
 
-    return {"regime": "R3_DocVQA_Multipage", "gold_removed": gold_removed, "by_k": by_k}
+    return {
+        "regime": "R3_DocVQA_Multipage",
+        "ablation": ablation_name or "full_cmcv",
+        "gold_removed": gold_removed,
+        "by_k": by_k,
+    }
 
 
 def run_r4_multiturn_dialogue(

@@ -30,7 +30,11 @@ verifiers:
     mu: 0.08
     use_geometry_layer: true
   attribute:
-    kappa: 12.0
+    encoder: "clip" # "clip" | "siglip"
+    clip_model: "ViT-B-32-quickgelu"
+    clip_pretrained: "openai"
+    siglip_model: "google/siglip-base-patch16-224"
+    kappa: 35.0
     gamma_g: 0.45
     non_exclusive_attributes:
       - "modern"

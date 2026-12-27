@@ -59,8 +59,10 @@ def verify(
     draft: str | None = typer.Option(None, "--draft", "-d", help="Draft VLM response y_t to verify and mitigate."),
     query: str = typer.Option("Verify the visual claims.", "--query", "-q", help="User query q_t."),
     config: Path | None = typer.Option(None, "--config", "-c", help="Path to YAML config."),
+    calibration: Path | None = typer.Option(None, "--calibration", help="Optional fitted calibrator JSON file."),
     ablation: str | None = typer.Option(None, "--ablation", help="Optional Table 6 ablation preset."),
     backend: str = typer.Option("auto", "--backend", "-b", help="Verifier backend: auto | vision | cpu."),
+    attr_encoder: str | None = typer.Option(None, "--attr-encoder", help="Attribute encoder: clip | siglip."),
     json_out: bool = typer.Option(False, "--json", help="Emit full TurnResult JSON."),
 ) -> None:
     """Verify a draft response (or auto-answer a question) against page images and emit mitigated output."""
@@ -70,8 +72,14 @@ def verify(
         for idx, p in enumerate(image, start=1)
     ]
     resolved = resolve_verifier_backend(backend)
-    cfg = load_config(config_path=config, ablation_name=ablation, overrides={"verifiers": {"backend": resolved}})
-    pipe = CMCVPipeline(config=cfg, ablation_name=ablation)
+    overrides: dict[str, object] = {"verifiers": {"backend": resolved}}
+    if attr_encoder:
+        overrides["verifiers"]["attribute"] = {"encoder": attr_encoder}  # type: ignore[index]
+    cfg = load_config(config_path=config, ablation_name=ablation, overrides=overrides)
+    calibrator = None
+    if calibration is not None:
+        calibrator = PerTypeCalibrator.from_dict(json.loads(calibration.read_text(encoding="utf-8")))
+    pipe = CMCVPipeline(config=cfg, ablation_name=ablation, calibrator=calibrator)
 
     draft_text = draft
     if not draft_text:
@@ -99,9 +107,17 @@ def verify(
     typer.echo(f"Mitigated: {result.mitigated_response}")
     typer.echo("\nClaims:")
     for vr in result.verification_results:
+        mm_flag = " [PAGE MISMATCH]" if vr.provenance.page_attribution_mismatch else ""
         typer.echo(
-            f"  - [{vr.claim.claim_type.value}] '{vr.claim.quote}' -> {vr.verdict.value} "
-            f"(S+={vr.s_plus:.3f}, S-={vr.s_minus:.3f}, tag={vr.cause_tag.value}, page={vr.provenance.best_page_idx})"
+            f"  - [{vr.claim.claim_type.value}] '{vr.claim.quote}' -> {vr.verdict.value}{mm_flag} "
+            f"(S+={vr.s_plus:.3f}/{vr.theta_plus:.3f}, S-={vr.s_minus:.3f}/{vr.theta_minus:.3f}, "
+            f"tag={vr.cause_tag.value}, page={vr.provenance.best_page_idx})"
+        )
+    if result.reverification_summary.get("enabled"):
+        rs = result.reverification_summary
+        typer.echo(
+            f"\nRe-verification: checked={rs.get('n_checked', 0)}, "
+            f"residual_contradicted={rs.get('residual_contradicted', 0)}, passed={rs.get('passed', True)}"
         )
 
 
@@ -182,6 +198,9 @@ def calibrate(
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     typer.echo(json.dumps(report, indent=2))
+    cal_out = output_json.with_name(output_json.stem + "_calibrator.json")
+    cal_out.write_text(json.dumps(calibrator.to_dict(), indent=2), encoding="utf-8")
+    typer.echo(f"Saved fitted calibrator to: {cal_out}")
 
 
 @app.command()

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import json
+
 import streamlit as st
 from PIL import Image
 
 from cmcv.analyzer import ImageAnalyzer, render_annotated_image
+from cmcv.calibration import PerTypeCalibrator
 from cmcv.config import load_config
 from cmcv.pipeline import CMCVPipeline, resolve_verifier_backend
 from cmcv.schemas import PageEvidence
 
 st.set_page_config(page_title="CMCV — Vision RAG Verifier & Image Analyzer", layout="wide")
 st.title("CMCV: Vision RAG Verifier & Full Image Analyzer")
-st.caption("Cross-Modal Consistency Verification with GroundingDINO + CLIP + RapidOCR + Deterministic Span Mitigation")
+st.caption("Cross-Modal Consistency Verification with GroundingDINO + CLIP/SigLIP + RapidOCR + Deterministic Span Mitigation")
 
 
 @st.cache_resource
@@ -21,15 +24,26 @@ def get_analyzer() -> ImageAnalyzer:
 
 
 @st.cache_resource
-def get_pipeline(backend_mode: str) -> CMCVPipeline:
+def get_pipeline(backend_mode: str, attr_encoder: str, calibrator_json: str | None) -> CMCVPipeline:
     resolved = resolve_verifier_backend(backend_mode)
-    cfg = load_config(overrides={"verifiers": {"backend": resolved}})
-    return CMCVPipeline(config=cfg)
+    cfg = load_config(
+        overrides={
+            "verifiers": {
+                "backend": resolved,
+                "attribute": {"encoder": attr_encoder},
+            }
+        }
+    )
+    calibrator = PerTypeCalibrator.from_dict(json.loads(calibrator_json)) if calibrator_json else None
+    return CMCVPipeline(config=cfg, calibrator=calibrator)
 
 
 with st.sidebar:
     st.header("Settings")
     backend_choice = st.selectbox("Verifier Backend", ["auto", "vision", "cpu"], index=0)
+    attr_encoder_choice = st.selectbox("Attribute Encoder (Eq. 4)", ["clip", "siglip"], index=0)
+    cal_file = st.file_uploader("Fitted Calibrator JSON (optional)", type=["json"])
+    calibrator_json = cal_file.getvalue().decode("utf-8") if cal_file is not None else None
     mode = st.radio(
         "Mode",
         ["Full Image Analyzer & Q&A", "Verify & Mitigate Draft Claims"],
@@ -99,7 +113,7 @@ else:
         height=100,
     )
     if st.button("Verify & Mitigate", type="primary"):
-        pipe = get_pipeline(backend_choice)
+        pipe = get_pipeline(backend_choice, attr_encoder_choice, calibrator_json)
         pages = [
             PageEvidence(page_id=f.name, page_idx=idx, image=img)
             for idx, (f, img) in enumerate(zip(uploaded_files, pil_images, strict=True), start=1)
@@ -114,6 +128,14 @@ else:
         with col2:
             st.markdown("**Mitigated Response (`y^_t`):**")
             st.success(result.mitigated_response)
+
+        if result.reverification_summary.get("enabled"):
+            rs = result.reverification_summary
+            st.caption(
+                f"Active backend: `{pipe.active_backend}` ({attr_encoder_choice}) | "
+                f"Re-verification passed: `{rs.get('passed')}` "
+                f"(checked={rs.get('n_checked', 0)}, residual_contradicted={rs.get('residual_contradicted', 0)})"
+            )
 
         st.markdown("### Claim-Level Verdicts & Provenance")
         if result.verification_results:
@@ -130,6 +152,7 @@ else:
                         "theta-": round(vr.theta_minus, 3),
                         "cause": vr.cause_tag.value,
                         "page": vr.provenance.best_page_idx,
+                        "page_mismatch": vr.provenance.page_attribution_mismatch,
                     }
                     for vr in result.verification_results
                 ],

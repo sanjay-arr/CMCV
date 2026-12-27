@@ -8,8 +8,8 @@ from typing import Any
 import numpy as np
 from scipy.stats import binomtest, wilcoxon
 
-from cmcv.calibration import compute_ece
-from cmcv.schemas import Verdict
+from cmcv.calibration import compute_brier, compute_ece
+from cmcv.schemas import ClaimType, Verdict
 
 
 def _safe_div(num: float, den: float) -> float:
@@ -54,6 +54,66 @@ def false_correction_rate(preds: Sequence[Verdict], golds: Sequence[Verdict]) ->
         return 0.0
     false_corr = sum(1 for i in sup_indices if preds[i] == Verdict.CONTRADICTED)
     return _safe_div(false_corr, len(sup_indices))
+
+
+def false_edit_rate(preds: Sequence[Verdict], golds: Sequence[Verdict]) -> float:
+    """Strict False-Edit Rate: fraction of truly Supported claims wrongly edited OR hedged (pred != Supported)."""
+    sup_indices = [i for i, g in enumerate(golds) if g == Verdict.SUPPORTED]
+    if not sup_indices:
+        return 0.0
+    wrong_edits = sum(1 for i in sup_indices if preds[i] != Verdict.SUPPORTED)
+    return _safe_div(wrong_edits, len(sup_indices))
+
+
+def confusion_matrix_3x3(
+    preds: Sequence[Verdict],
+    golds: Sequence[Verdict],
+) -> dict[str, dict[str, int]]:
+    """Return 3x3 confusion matrix indexed by [gold_verdict][pred_verdict]."""
+    labels = [Verdict.SUPPORTED, Verdict.CONTRADICTED, Verdict.UNVERIFIABLE]
+    mat: dict[str, dict[str, int]] = {
+        g.value: {p.value: 0 for p in labels} for g in labels
+    }
+    for p, g in zip(preds, golds, strict=True):
+        mat[g.value][p.value] += 1
+    return mat
+
+
+def per_claim_type_metrics(
+    preds: Sequence[Verdict],
+    golds: Sequence[Verdict],
+    claim_types: Sequence[ClaimType | str],
+    confidences: Sequence[float] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute claim-level metrics stratified by ClaimType (obj, attr, cnt, spa, ocr)."""
+    grouped: dict[str, list[int]] = {}
+    for i, ct in enumerate(claim_types):
+        key = ct.value if isinstance(ct, ClaimType) else str(ct)
+        grouped.setdefault(key, []).append(i)
+    out: dict[str, dict[str, Any]] = {}
+    for key in sorted(grouped):
+        idxs = grouped[key]
+        sub_p = [preds[i] for i in idxs]
+        sub_g = [golds[i] for i in idxs]
+        sub_c = [confidences[i] for i in idxs] if confidences is not None else None
+        out[key] = summarize_claim_metrics(sub_p, sub_g, confidences=sub_c)
+    return out
+
+
+def paired_bootstrap_diff_ci(
+    preds_a: Sequence[Verdict],
+    preds_b: Sequence[Verdict],
+    golds: Sequence[Verdict],
+    n_boot: int = 1000,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Paired bootstrap CI for accuracy(A) - accuracy(B)."""
+    a = np.asarray([1.0 if p == g else 0.0 for p, g in zip(preds_a, golds, strict=True)], dtype=np.float64)
+    b = np.asarray([1.0 if p == g else 0.0 for p, g in zip(preds_b, golds, strict=True)], dtype=np.float64)
+    diff = a - b
+    pt, lo, hi = bootstrap_ci(diff, n_boot=n_boot, ci=ci, seed=seed)
+    return {"delta_accuracy": pt, "ci_low": lo, "ci_high": hi}
 
 
 def char_span_iou(pred_span: tuple[int, int], gold_span: tuple[int, int]) -> float:
@@ -186,9 +246,37 @@ def summarize_claim_metrics(
     """Compute complete Section 5 claim-level evaluation metrics."""
     contradicted = compute_prf_for_verdict(preds, golds, Verdict.CONTRADICTED)
     supported = compute_prf_for_verdict(preds, golds, Verdict.SUPPORTED)
+    unverifiable = compute_prf_for_verdict(preds, golds, Verdict.UNVERIFIABLE)
     abst_acc = abstention_accuracy(preds, golds)
     fcr = false_correction_rate(preds, golds)
+    fcr_any = false_edit_rate(preds, golds)
     exact_acc = _safe_div(sum(1 for p, g in zip(preds, golds, strict=True) if p == g), len(golds))
+
+    n_judged = sum(1 for p in preds if p != Verdict.UNVERIFIABLE)
+    coverage = _safe_div(n_judged, len(golds))
+    sel_acc = _safe_div(
+        sum(1 for p, g in zip(preds, golds, strict=True) if p != Verdict.UNVERIFIABLE and p == g),
+        n_judged,
+    )
+    present_f1s = [
+        m["f1"]
+        for m in (supported, contradicted, unverifiable)
+        if m["support"] > 0
+    ]
+    macro_f1 = float(np.mean(present_f1s)) if present_f1s else 0.0
+
+    # Raw claim error rate before vs after mitigation (assuming Contradicted claims get fixed/excised
+    # when predicted Contradicted, and Supported claims stay untouched unless falsely contradicted)
+    raw_err_rate = _safe_div(sum(1 for g in golds if g == Verdict.CONTRADICTED), len(golds))
+    post_err_rate = _safe_div(
+        sum(
+            1
+            for p, g in zip(preds, golds, strict=True)
+            if (g == Verdict.CONTRADICTED and p == Verdict.SUPPORTED)
+            or (g == Verdict.SUPPORTED and p == Verdict.CONTRADICTED)
+        ),
+        len(golds),
+    )
 
     correct_indicators = [1.0 if p == g else 0.0 for p, g in zip(preds, golds, strict=True)]
     acc_pt, acc_lo, acc_hi = bootstrap_ci(correct_indicators)
@@ -201,6 +289,7 @@ def summarize_claim_metrics(
     mean_span_iou = float(np.mean(span_ious)) if span_ious else 1.0
 
     ece = 0.0
+    brier = 0.0
     if confidences is not None and len(confidences) == len(golds):
         scored_pairs = [
             (c, 1 if p == g else 0)
@@ -208,25 +297,35 @@ def summarize_claim_metrics(
             if p != Verdict.UNVERIFIABLE
         ]
         if scored_pairs:
-            ece = compute_ece(
-                [c for c, _ in scored_pairs],
-                [y for _, y in scored_pairs],
-                n_bins=10,
-            )
+            probs_s = [c for c, _ in scored_pairs]
+            labels_s = [y for _, y in scored_pairs]
+            ece = compute_ece(probs_s, labels_s, n_bins=10)
+            brier = compute_brier(probs_s, labels_s)
 
     return {
         "n_claims": len(golds),
         "exact_accuracy": exact_acc,
         "accuracy_ci95": [acc_lo, acc_hi],
+        "macro_f1": macro_f1,
+        "coverage": coverage,
+        "selective_accuracy": sel_acc,
         "contradicted_precision": contradicted["precision"],
         "contradicted_recall": contradicted["recall"],
         "contradicted_f1": contradicted["f1"],
         "supported_precision": supported["precision"],
         "supported_recall": supported["recall"],
         "supported_f1": supported["f1"],
+        "unverifiable_precision": unverifiable["precision"],
+        "unverifiable_recall": unverifiable["recall"],
+        "unverifiable_f1": unverifiable["f1"],
         "abstention_accuracy": abst_acc,
         "false_correction_rate": fcr,
+        "false_edit_rate_any": fcr_any,
+        "raw_contradiction_rate": raw_err_rate,
+        "post_verification_error_rate": post_err_rate,
         "char_span_iou": mean_span_iou,
         "ece": ece,
+        "brier_score": brier,
+        "confusion_matrix": confusion_matrix_3x3(preds, golds),
         "point_accuracy": acc_pt,
     }

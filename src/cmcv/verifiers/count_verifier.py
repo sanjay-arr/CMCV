@@ -3,24 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
 
 import numpy as np
 
 from cmcv.cache import compute_dhash, hamming_distance
 from cmcv.schemas import AtomicClaim, BoundingBox, CauseTag, PageEvidence, VerifierEvidence
 from cmcv.verifiers.base import BaseVerifier
+from cmcv.verifiers.cpu_backends import assess_page_quality
 from cmcv.verifiers.object_verifier import ObjectVerifier
 
 
-def nms_boxes(boxes: Sequence[BoundingBox], iou_threshold: float = 0.50) -> list[BoundingBox]:
+def nms_boxes(
+    boxes: Sequence[BoundingBox],
+    iou_threshold: float = 0.50,
+    nested_ioa_threshold: float | None = None,
+) -> list[BoundingBox]:
     """Greedy Non-Maximum Suppression over normalized bounding boxes."""
     if not boxes:
         return []
     ordered = sorted(boxes, key=lambda b: b.confidence, reverse=True)
     kept: list[BoundingBox] = []
     for cand in ordered:
-        if all(cand.iou(k) <= iou_threshold for k in kept):
+        suppress = False
+        for k in kept:
+            if cand.iou(k) > iou_threshold:
+                suppress = True
+                break
+            if nested_ioa_threshold is not None and (
+                cand.ioa(k) >= nested_ioa_threshold or k.ioa(cand) >= nested_ioa_threshold
+            ):
+                suppress = True
+                break
+        if not suppress:
             kept.append(cand)
     return kept
 
@@ -54,17 +68,20 @@ def deduplicate_pages(
         img = page.load_image()
         dhash = compute_dhash(img)
         thumb = np.asarray(img.convert("RGB").resize((16, 16)), dtype=np.float32).reshape(-1)
-        norm = float(np.linalg.norm(thumb))
-        vec = thumb / norm if norm > 1e-12 else thumb
+        # Mean-center thumbnail so distinct white-background documents do not collide at cos > 0.96
+        centered = thumb - float(np.mean(thumb))
+        norm = float(np.linalg.norm(centered))
+        vec = centered / norm if norm > 1e-12 else centered
 
         is_dup = False
         for h_prev, v_prev in zip(seen_hashes, seen_vecs, strict=True):
             if hamming_distance(dhash, h_prev) <= phash_hamming_threshold:
                 is_dup = True
                 break
-            if float(np.dot(vec, v_prev)) >= cosine_threshold:
-                is_dup = True
-                break
+            if norm > 1e-12 and float(np.linalg.norm(v_prev)) > 1e-12:
+                if float(np.dot(vec, v_prev)) >= cosine_threshold:
+                    is_dup = True
+                    break
 
         if not is_dup:
             unique.append(page)
@@ -101,9 +118,13 @@ class CountVerifier(BaseVerifier):
         self.use_geometry_layer = use_geometry_layer
 
     def _is_crowded(self, raw_boxes: Sequence[BoundingBox]) -> bool:
-        """Detect heavy overlapping box crowding where counts are unreliable."""
+        """Detect heavy overlapping box crowding where counts are unreliable.
+
+        Requires >= 3 overlapping detections so a single object with 2 pre-NMS duplicate
+        proposals is resolved by NMS rather than falsely rejected as crowded.
+        """
         n = len(raw_boxes)
-        if n < 2:
+        if n < 3:
             return False
         total_pairs = n * (n - 1) // 2
         crowded_pairs = 0
@@ -114,7 +135,10 @@ class CountVerifier(BaseVerifier):
         return (crowded_pairs / total_pairs) >= self.crowding_pair_fraction
 
     def verify_page_with_pmf(
-        self, claim: AtomicClaim, page: PageEvidence
+        self,
+        claim: AtomicClaim,
+        page: PageEvidence,
+        allow_unscoped_refutation: bool = True,
     ) -> tuple[VerifierEvidence, np.ndarray | None]:
         """Verify count on one page and also return raw Poisson-binomial PMF."""
         n_target = claim.expected_count
@@ -133,12 +157,31 @@ class CountVerifier(BaseVerifier):
                 None,
             )
 
+        # Enforce page-quality guard (matches Table 3 / Section 4.2)
+        img = page.load_image()
+        quality = assess_page_quality(
+            img,
+            min_resolution_px=self.object_verifier.min_resolution_px,
+            blur_threshold=self.object_verifier.blur_laplacian_threshold,
+        )
+        is_degraded = bool(quality["is_degraded"] or page.quality_flags.get("degraded", False))
+        if is_degraded:
+            return (
+                self.unjudgeable(
+                    page.page_idx,
+                    CauseTag.QUALITY_DEGRADED,
+                    self.version,
+                    details={"quality": quality},
+                ),
+                None,
+            )
+
         raw_boxes = self.object_verifier.detect_entity(page, entity)
         if not self.use_geometry_layer:
             # Ablation: no_geometry_layer disables NMS + Poisson-binomial DP and uses coarse count match
             coarse_n = len(raw_boxes)
             s_plus = 0.75 if coarse_n == n_target else 0.15
-            s_minus = 0.75 if coarse_n != n_target else 0.10
+            s_minus = 0.75 if (coarse_n != n_target and (claim.page_scope is not None or allow_unscoped_refutation)) else 0.0
             ev = VerifierEvidence(
                 page_idx=page.page_idx,
                 sigma_plus=s_plus,
@@ -182,11 +225,12 @@ class CountVerifier(BaseVerifier):
         argmax_count = int(np.argmax(pmf))
         argmax_prob = float(pmf[argmax_count])
 
-        # Respect page-scope rule for zero-box absence unless page-scoped
+        # Respect page-scope rule for zero-box absence and avoid distractor false-conflict on unscoped multi-page pools
         if len(boxes) == 0 and claim.page_scope is None:
             return self.unjudgeable(page.page_idx, CauseTag.UNSCOPED_ABSENCE, self.version), pmf
 
-        rho = self.default_neg_reliability
+        can_refute = (claim.page_scope is not None) or allow_unscoped_refutation
+        rho = self.default_neg_reliability if can_refute else 0.0
         sigma_plus = float(max(0.0, min(1.0, p_exact)))
         sigma_minus = float(max(0.0, min(1.0, rho * (1.0 - p_exact))))
 
@@ -207,13 +251,22 @@ class CountVerifier(BaseVerifier):
                 "probs": probs,
                 "pmf": [float(x) for x in pmf],
                 "argmax_count": argmax_count,
+                "can_refute": can_refute,
             },
         )
         return ev, pmf
 
     def verify_page(self, claim: AtomicClaim, page: PageEvidence) -> VerifierEvidence:
-        ev, _ = self.verify_page_with_pmf(claim, page)
+        ev, _ = self.verify_page_with_pmf(claim, page, allow_unscoped_refutation=True)
         return ev
+
+    def verify_pages(self, claim: AtomicClaim, pages: list[PageEvidence]) -> list[VerifierEvidence]:
+        """Verify page-scoped counts across pages; suppress distractor refutation on unscoped k > 1 pools."""
+        allow_unscoped_ref = len(pages) <= 1
+        return [
+            self.verify_page_with_pmf(claim, p, allow_unscoped_refutation=allow_unscoped_ref)[0]
+            for p in pages
+        ]
 
     def verify_multipage_total(
         self,
@@ -273,7 +326,3 @@ class CountVerifier(BaseVerifier):
                 "argmax_count": argmax_count,
             },
         )
-
-
-def _unused_any_type() -> Any:  # pragma: no cover
-    return None

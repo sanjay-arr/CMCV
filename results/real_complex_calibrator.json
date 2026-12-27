@@ -1,0 +1,63 @@
+{
+  "method": "temperature",
+  "fitted_kappa": 130.6587410694436,
+  "fitted_theta_plus": {
+    "obj": 0.4,
+    "attr": 0.4,
+    "cnt": 0.15,
+    "spa": 0.1,
+    "ocr": 0.1
+  },
+  "fitted_theta_minus": {
+    "obj": 0.35,
+    "attr": 0.4,
+    "cnt": 0.85,
+    "spa": 0.1,
+    "ocr": 0.1
+  },
+  "fitted_theta_plus_by_scope": {},
+  "pos_calibrators": {
+    "obj": {
+      "type": "temperature",
+      "temperature": 0.3946539899473474
+    },
+    "attr": {
+      "type": "temperature",
+      "temperature": 5.532874604562719
+    },
+    "cnt": {
+      "type": "temperature",
+      "temperature": 0.9058985659793827
+    },
+    "spa": {
+      "type": "temperature",
+      "temperature": 1.0
+    },
+    "ocr": {
+      "type": "temperature",
+      "temperature": 1.0
+    }
+  },
+  "neg_calibrators": {
+    "obj": {
+      "type": "temperature",
+      "temperature": 0.2715917053051609
+    },
+    "attr": {
+      "type": "temperature",
+      "temperature": 6.492972116987936
+    },
+    "cnt": {
+      "type": "temperature",
+      "temperature": 0.4210553123242572
+    },
+    "spa": {
+      "type": "temperature",
+      "temperature": 1.0
+    },
+    "ocr": {
+      "type": "temperature",
+      "temperature": 1.0
+    }
+  }
+}
